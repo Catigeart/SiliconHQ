@@ -5,6 +5,7 @@ import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { previewStepInput, runTemplate } from '../template-runner.js';
+import { continuationRoutes } from '../round-routing.js';
 import { workflowTemplateSchema } from '../workflow-templates.js';
 import { WorkflowStore } from '../dist/storage/workflows.js';
 import { RunStore } from '../dist/storage/runs.js';
@@ -36,12 +37,17 @@ function fixture(t, steps, dispatch = async (node) => readReport(node.id), globa
     cwd,
     stores,
     calls,
-    run(request, signal = new AbortController().signal, replacement) {
+    run(
+      request,
+      signal = new AbortController().signal,
+      replacement,
+      frozen = { session: 'test', template },
+    ) {
       return runTemplate({
         request,
         replacement,
         cwd,
-        frozen: { session: 'test', template },
+        frozen,
         ...stores(),
         signal,
         globalBudget,
@@ -54,6 +60,70 @@ function fixture(t, steps, dispatch = async (node) => readReport(node.id), globa
     },
   };
 }
+
+test('the first delegation after switching uses the confirmed route and archives the prior round', async (t) => {
+  const seen = [];
+  const f = fixture(t, [step('read', 'read', { model: 'old' })], async (node) => {
+    seen.push(node);
+    return readReport(node.id);
+  });
+  const first = await f.run({ action: 'start', prompt: 'first' });
+  const providers = [
+    { name: 'spawn', read: true, develop: true, modelOverride: true },
+    { name: 'external', read: false, develop: true },
+  ];
+  const config = {
+    agentInstances: [
+      { id: 'next', name: 'Next', backend: 'spawn', model: 'new', reasoningEffort: 'high' },
+    ],
+  };
+  const choose = (backend, target = 'read') => ({ target, backend });
+  const renew = (choices) => continuationRoutes(first.dsh, config, providers, choices);
+  assert.throws(() => renew([choose('external')]), /权限/);
+  assert.throws(() => renew([choose('spawn', 'gate')]), /没有/);
+  assert.throws(() => renew([choose('spawn'), choose('spawn')]), /重复/);
+  const { plan } = renew([choose('sihq-agent:next')]);
+  const second = await f.run(
+    { action: 'continue', id: first.id, prompt: 'second', expectedRound: 1 },
+    undefined,
+    undefined,
+    plan,
+  );
+  assert.equal(second.status, 'completed');
+  assert.deepEqual(
+    seen.map((s) => s.model),
+    ['old', 'new'],
+  );
+  assert.equal(seen[1].reasoningEffort, 'high');
+  assert.equal(seen[1].instanceId, 'next');
+  const stored = f.stores().flows.read(first.id);
+  assert.equal(stored.rounds[0].dsh.template.steps[0].model, 'old');
+  assert.equal(stored.dsh.template.steps[0].model, 'new');
+  const reset = continuationRoutes(stored.dsh, config, providers, [choose('spawn')]);
+  for (const key of ['model', 'reasoningEffort', 'instanceId'])
+    assert.equal(reset.plan.template.steps[0][key], undefined);
+  const previous = {
+    roles: { developer: { backend: 'spawn', model: 'old' }, reviewer: { backend: 'spawn' } },
+  };
+  const builtin = continuationRoutes(previous, config, providers, [
+    choose('external', 'developer'),
+  ]);
+  assert.deepEqual(builtin.plan.roles.developer, { backend: 'external' });
+  assert.deepEqual(builtin.plan.roles.reviewer, previous.roles.reviewer);
+  assert.equal(previous.roles.developer.model, 'old');
+  assert.equal(previous.roles.feedback, undefined);
+  assert.deepEqual(builtin.plan.roles.feedback, { backend: 'spawn', model: 'old' });
+  assert.ok(
+    builtin.targets.some(
+      (t) => t.id === 'feedback' && !t.options.some((o) => o.key === 'external'),
+    ),
+  );
+  const feedback = continuationRoutes(previous, config, providers, [
+    choose('sihq-agent:next', 'feedback'),
+  ]);
+  assert.equal(feedback.plan.roles.feedback.instanceId, 'next');
+  assert.deepEqual(feedback.plan.roles.developer, previous.roles.developer);
+});
 
 test('reassigning parallel failures handles exactly one attempt per confirmation', async (t) => {
   const steps = ['red', 'green', 'blue'].map((id) => step(id, 'read', { parallelGroup: 'checks' }));

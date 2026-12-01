@@ -1,3 +1,5 @@
+import { Worker } from 'node:worker_threads';
+import { once } from 'node:events';
 import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -73,4 +75,27 @@ test('a checkpoint projection observes one revision and failed derived writes ro
     /fixture: derived write failed/,
   );
   assert.equal(journal.readCheckpoint('flow.json'), 2);
+});
+
+test('a status reader waits for a short exclusive database lock', async (t) => {
+  const journal = fixture(t);
+  journal.checkpoint('flow.json', 7);
+  const flag = new Int32Array(new SharedArrayBuffer(4));
+  const worker = new Worker(
+    `
+    const {parentPort,workerData}=require('node:worker_threads');
+    const db = new (require('node:sqlite').DatabaseSync)(workerData.file);
+    db.exec('PRAGMA journal_mode=DELETE; BEGIN EXCLUSIVE');
+    parentPort.postMessage('locked');
+    Atomics.wait(workerData.flag, 0, 0, 5000);
+    Atomics.wait(workerData.flag, 0, 1, 30);
+    db.exec('COMMIT'); db.close();
+  `,
+    { eval: true, workerData: { file: journal.file, flag } },
+  );
+  t.after(() => worker.terminate());
+  await once(worker, 'message');
+  Atomics.store(flag, 0, 1);
+  Atomics.notify(flag, 0);
+  assert.equal(journal.readCheckpoint('flow.json'), 7);
 });

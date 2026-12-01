@@ -169,6 +169,45 @@ function createModelChoices(ctx, call) {
   return load;
 }
 
+// terminal/launch-receipt.js
+function launchTransportError(error) {
+  const message = error?.message ?? String(error);
+  const status = error?.status ?? Number(/^transport failure for \/api\/commands\/execute: HTTP (401|403)$/.exec(message)?.[1]);
+  if (status === 401 || status === 403) {
+    const hint = status === 401 ? "请重新连接 Desktop。" : "请核对 Desktop 的连接地址与请求来源。";
+    return Object.assign(
+      new Error("Desktop 已拒绝提交（HTTP " + status + "）。" + hint, { cause: error }),
+      { code: "sihq/desktop-rejected", status, deliveryUnknown: false }
+    );
+  }
+  return Object.assign(new Error(message, { cause: error }), {
+    code: error?.code,
+    deliveryUnknown: true
+  });
+}
+function commandResult(response) {
+  const result = response?.result;
+  if (!result?.kind) throw launchTransportError(new Error("宿主未返回指令结果"));
+  if (result.kind !== "success") throw new Error(result.text || "宿主拒绝执行指令");
+  return result;
+}
+async function submitWithReceipt(send, readReceipt) {
+  let result, deliveryError;
+  try {
+    result = await send();
+  } catch (error) {
+    if (!error.deliveryUnknown) throw error;
+    deliveryError = error;
+  }
+  let receipt;
+  try {
+    receipt = await readReceipt();
+  } catch {
+  }
+  if (deliveryError && !receipt?.jobId && !receipt?.flowId && !receipt?.error) throw deliveryError;
+  return { result, receipt };
+}
+
 // client/launch-dialog.js
 var import_react7 = __toESM(require("react"), 1);
 var import_client = require("react-dom/client");
@@ -206,14 +245,14 @@ function keepEditorFocusVisible(bar) {
   const editor = bar?.closest("[data-sihq-editor]");
   if (!(editor instanceof HTMLElement)) return;
   const onFocus = (event) => {
-    const field = event.target;
-    if (!(field instanceof HTMLElement) || bar.contains(field)) return;
+    const field2 = event.target;
+    if (!(field2 instanceof HTMLElement) || bar.contains(field2)) return;
     queueMicrotask(() => {
-      if (document.activeElement !== field || !bar.isConnected) return;
-      const rect = field.getBoundingClientRect();
+      if (document.activeElement !== field2 || !bar.isConnected) return;
+      const rect = field2.getBoundingClientRect();
       const hit = document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2);
       if (bar.contains(hit)) {
-        field.scrollIntoView({ block: "center", inline: "nearest", behavior: "instant" });
+        field2.scrollIntoView({ block: "center", inline: "nearest", behavior: "instant" });
       }
     });
   };
@@ -664,14 +703,21 @@ function VerificationEvidence({ report }) {
   );
 }
 
-// client/workflow-model.js
+// workflow-settings-model.js
+var builtinKeys = [...Object.keys(defaultRoleFields), "maxRepairs", "reviewPolicy"];
+function builtinSettings(config) {
+  return Object.fromEntries(
+    builtinKeys.filter((key) => config[key] !== void 0).map((key) => [key, config[key]])
+  );
+}
 var defaults = {
   ...defaultRoleFields,
   maxRepairs: defaultRepairBudget,
   reviewPolicy: "strict",
   selectedTemplate: defaultWorkflowId,
   templates: [],
-  agentInstances: []
+  agentInstances: [],
+  customBackends: []
 };
 function exampleCommand(t) {
   if (/["'\r\n]/.test(t.id))
@@ -780,26 +826,6 @@ function usages(config, ref) {
     )
   ];
 }
-function replaceUsages(config, references, replacement) {
-  const ops = [];
-  let templates;
-  for (const ref of references) {
-    if (ref.role) {
-      ops.push({ op: "set", path: [ref.role], value: replacement });
-    } else {
-      templates ??= [...config.templates];
-      const row = templates[ref.templateIndex];
-      if (row === config.templates[ref.templateIndex])
-        templates[ref.templateIndex] = { ...row, steps: [...row.steps] };
-      templates[ref.templateIndex].steps[ref.stepIndex] = {
-        ...row.steps[ref.stepIndex],
-        backend: replacement
-      };
-    }
-  }
-  if (templates) ops.push({ op: "set", path: ["templates"], value: templates });
-  return ops;
-}
 
 // client/workflow-import.js
 var import_react4 = __toESM(require("react"), 1);
@@ -871,6 +897,7 @@ function ImportWorkflow({ rpc, revision, write, close, repairLimit, disabled }) 
     setLoading(true);
     try {
       const result = await rpc("prepareImport", {
+        revision: expected,
         file,
         choices: info.backends.map(({ source }, i) => [source, choices[i]]),
         syncBudget,
@@ -887,7 +914,8 @@ function ImportWorkflow({ rpc, revision, write, close, repairLimit, disabled }) 
   async function commit() {
     setLoading(true);
     try {
-      if (await write(plan.ops, expected, "已导入「" + plan.name + "」。")) close();
+      if (await write(plan.ops, expected, "已导入「" + plan.name + "」。", void 0, plan.targets))
+        close();
     } finally {
       setLoading(false);
     }
@@ -913,6 +941,7 @@ function ImportWorkflow({ rpc, revision, write, close, repairLimit, disabled }) 
     ),
     loading && h("p", { role: "status" }, "处理中…"),
     error && h("p", { role: "alert" }, error),
+    plan?.warnings?.map((w) => h("p", { key: w, role: "status" }, w)),
     stale && h("p", { role: "alert" }, "配置已更新，请重新选择文件以获取最新预览。"),
     info && h(
       import_react4.default.Fragment,
@@ -1189,7 +1218,7 @@ function CommandField({ command, notify }) {
     })
   );
 }
-function WorkflowRepair({ row, raw, revision, templates, selected, rpc, write, disabled, open }) {
+function WorkflowRepair({ row, raw, revision, selected, writeChange, disabled, open }) {
   function clearMissingInputs(draft) {
     const seen = /* @__PURE__ */ new Set();
     for (const step of draft.steps) {
@@ -1203,20 +1232,11 @@ function WorkflowRepair({ row, raw, revision, templates, selected, rpc, write, d
     return draft;
   }
   async function save(value, expected) {
-    const next = [...templates];
-    let newId;
-    if (value === void 0) next.splice(row.index, 1);
-    else {
-      const fixed = await rpc("validateTemplate", { template: value });
-      if (next.some((t, i) => i !== row.index && workflowRowId(t) === fixed.id))
-        throw new Error("流程 ID 已被占用，请另取一个 ID。");
-      next[row.index] = fixed;
-      newId = fixed.id;
-    }
-    const ops = [{ op: "set", path: ["templates"], value: next }];
-    if (selected === row.id && selected !== "siliconhq" && !next.some((t) => workflowRowId(t) === selected))
-      ops.push({ op: "set", path: ["selectedTemplate"], value: newId || "siliconhq" });
-    return write(ops, expected, value === void 0 ? "已删除损坏的工作流。" : "已保存修复。");
+    return writeChange(
+      { kind: "workflow", op: "repair", index: row.index, value },
+      expected,
+      value === void 0 ? "已删除损坏的工作流。" : "已保存修复。"
+    );
   }
   return h(RowRepair, {
     title: row.name,
@@ -1244,6 +1264,7 @@ function WorkflowList({
   disabled,
   open,
   create,
+  writeChange,
   write,
   notice,
   notify,
@@ -1255,20 +1276,12 @@ function WorkflowList({
   async function remove(t) {
     if (panel?.kind !== "delete" || panel.id !== t.id || panel.revision !== revision || workflowRowId(rawTemplates[t.index]) !== t.id || selected === t.id && !saved.some((o) => o.id === replacement && o.id !== t.id))
       return;
-    const ops = [
-      {
-        op: "set",
-        path: ["templates"],
-        value: rawTemplates.filter((_, index) => index !== t.index)
-      }
-    ];
-    if (t.id === selected)
-      ops.push({
-        op: "set",
-        path: ["selectedTemplate"],
-        value: replacement
-      });
-    if (await write(ops, panel.revision, "已删除「" + t.name + "」。")) setPanel(null);
+    if (await writeChange(
+      { kind: "workflow", op: "delete", id: t.id, ...t.id === selected && { replacement } },
+      panel.revision,
+      "已删除「" + t.name + "」。"
+    ))
+      setPanel(null);
   }
   return h(
     "div",
@@ -1322,10 +1335,8 @@ function WorkflowList({
         row,
         raw: rawTemplates[row.index],
         revision,
-        templates: rawTemplates,
         selected,
-        rpc,
-        write,
+        writeChange,
         disabled,
         open
       })
@@ -1349,8 +1360,8 @@ function WorkflowList({
         items.push({
           label: "设为默认",
           disabled,
-          onClick: () => write(
-            [{ op: "set", path: ["selectedTemplate"], value: t.id }],
+          onClick: () => writeChange(
+            { kind: "workflow", op: "default", id: t.id },
             revision,
             "默认流程已设为「" + t.name + "」。"
           )
@@ -1461,6 +1472,9 @@ function Preflight({ report }) {
     "section",
     { "aria-label": "启动前检查" },
     h("strong", null, report.ok ? "启动前检查通过" : "启动前检查未通过"),
+    report.warnings?.map(
+      (item, i) => h("p", { key: i }, "待实际委派确认 · " + item.step + " · " + item.message)
+    ),
     report.diagnostics.length > 0 && h(
       "ul",
       null,
@@ -1470,11 +1484,11 @@ function Preflight({ report }) {
     )
   );
 }
-function RefreshableDialog({ initial, prepare, ...props }) {
-  const [current, setCurrent] = import_react7.default.useState(initial);
+function RefreshableDialog({ initial: initial2, prepare, ...props }) {
+  const [current, setCurrent] = import_react7.default.useState(initial2);
   const [task, setTask] = import_react7.default.useState("");
-  async function refresh() {
-    setCurrent(await prepare(current.plan.token));
+  async function refresh(routes) {
+    setCurrent(await prepare(current.plan.token, routes));
   }
   return h(LaunchDialog, {
     key: current.plan.token,
@@ -1483,7 +1497,7 @@ function RefreshableDialog({ initial, prepare, ...props }) {
     task,
     setTask,
     refresh,
-    refreshed: current !== initial
+    refreshed: current !== initial2
   });
 }
 function LaunchDialog({
@@ -1535,6 +1549,24 @@ function LaunchDialog({
       );
     }
   }
+  const targets = flow.routeTargets ?? [];
+  async function recheck(changedTarget = void 0, selected = "") {
+    if (inFlight.current) return;
+    inFlight.current = true;
+    setRefreshing(true);
+    const routes = targets.flatMap((target) => {
+      const backend = target.id === changedTarget ? selected : target.selected;
+      return backend ? [{ target: target.id, backend }] : [];
+    });
+    try {
+      await refresh(routes);
+    } catch (failure) {
+      setError(failure.message);
+      if (failure.code === "sihq/preview-unavailable") setUncertain(true);
+      setRefreshing(false);
+      inFlight.current = false;
+    }
+  }
   const footer = h(
     "div",
     { className: "sihq-launch-footer" },
@@ -1557,19 +1589,7 @@ function LaunchDialog({
         {
           variant: "ghost",
           disabled: submitting || refreshing,
-          onClick: async () => {
-            if (inFlight.current) return;
-            inFlight.current = true;
-            setRefreshing(true);
-            try {
-              await refresh();
-            } catch (error2) {
-              setError(error2.message);
-              if (error2.code === "sihq/preview-unavailable") setUncertain(true);
-              setRefreshing(false);
-              inFlight.current = false;
-            }
-          }
+          onClick: () => recheck()
         },
         "重新检查"
       ),
@@ -1627,6 +1647,30 @@ function LaunchDialog({
         h(CommandField, { command: plan.command, notify: setCopyNotice }),
         copyNotice && h("small", { role: "status" }, copyNotice)
       ),
+      continuation && targets.length > 0 && h(
+        "fieldset",
+        { disabled: submitting || refreshing || uncertain },
+        h("legend", null, "本轮执行者"),
+        targets.map(
+          (target) => h(
+            "label",
+            { key: target.id, className: "sihq-launch-field" },
+            target.label,
+            h(
+              "select",
+              {
+                value: target.selected,
+                onChange: (e) => recheck(target.id, e.currentTarget.value)
+              },
+              h("option", { value: "" }, "沿用上轮 · " + target.previous),
+              target.options.map(
+                (option) => h("option", { key: option.key, value: option.key }, option.label)
+              )
+            )
+          )
+        ),
+        h("small", null, "切换执行者后，请重新勾选要交给新执行者的资料。任务文字会保留。")
+      ),
       continuation && flow.canInheritReports && h(import_dsh_client_ui_primitives4.Checkbox, {
         label: "各角色继承各自的上一轮报告",
         checked: inheritReports,
@@ -1656,8 +1700,8 @@ function LaunchDialog({
 }
 function createTaskDialog() {
   let active;
-  return (scope, initial, continuation, prepare, openHistory) => {
-    const { plan } = initial;
+  return (scope, initial2, continuation, prepare, openHistory) => {
+    const { plan } = initial2;
     if (active?.token === plan.token && active.scope === scope) return;
     active?.close();
     const close = () => {
@@ -1665,7 +1709,7 @@ function createTaskDialog() {
     };
     const dispose = scope.effect(() => {
       const root = (0, import_client.createRoot)(document.createElement("div"));
-      root.render(h(RefreshableDialog, { initial, prepare, continuation, close, openHistory }));
+      root.render(h(RefreshableDialog, { initial: initial2, prepare, continuation, close, openHistory }));
       return () => {
         if (active?.close === close) active = void 0;
         root.unmount();
@@ -2135,13 +2179,11 @@ function installRunHistory(ctx, call) {
           "/sihq " + JSON.stringify(args),
           []
         );
-        if (!response.ok) throw new Error(response.error.message);
+        if (!response.ok) throw response.error;
       } catch (error) {
-        throw Object.assign(new Error(error.message), { deliveryUnknown: true });
+        throw launchTransportError(error);
       }
-      const result = response.value?.result;
-      if (result?.kind !== "success") throw new Error(result?.text || "提交失败，请检查当前会话。");
-      return result;
+      return commandResult(response.value);
     } finally {
       managedCommands.delete(sessionId);
     }
@@ -2171,7 +2213,7 @@ function installRunHistory(ctx, call) {
   function History({
     sessionId,
     initialOffset,
-    select = (id, offset) => openDetail(sessionId, id, offset)
+    select: select2 = (id, offset) => openDetail(sessionId, id, offset)
   }) {
     const [offset, setOffset] = import_react12.default.useState(initialOffset);
     const [revision, refresh] = import_react12.default.useReducer((n) => n + 1, 0);
@@ -2212,7 +2254,7 @@ function installRunHistory(ctx, call) {
           h(
             "div",
             null,
-            button("查看详情", () => select(item.id, offset))
+            button("查看详情", () => select2(item.id, offset))
           )
         )
       ),
@@ -2561,7 +2603,7 @@ function installRunHistory(ctx, call) {
     );
   }
   async function beginNextRound(sessionId, id) {
-    const prepare = (replaces = void 0) => call("prepareContinuation", { sessionId, id, replaces });
+    const prepare = (replaces = void 0, routes = []) => call("prepareContinuation", { sessionId, id, replaces, routes });
     openLaunchDialog(sessionId, await prepare(), true, prepare);
   }
   function openLaunchDialog(sessionId, initialPlan, continuation, prepare) {
@@ -2571,25 +2613,16 @@ function installRunHistory(ctx, call) {
       const loadSources = (includeDiff, id) => id ? call("contextReference", { sessionId, token: plan.token, id }) : call("contextSources", { sessionId, token: plan.token, includeDiff, compact: true });
       const documents = (request, signal) => call("projectDocuments", { sessionId, token: plan.token, ...request }, signal);
       async function submit(prompt, ids, inheritReports) {
-        let deliveryError, result;
-        try {
-          result = await dispatch(sessionId, [
+        const { result, receipt } = await submitWithReceipt(
+          () => dispatch(sessionId, [
             "launch",
             plan.token,
             prompt,
             JSON.stringify(ids),
             ...inheritReports ? ["--inherit-reports"] : []
-          ]);
-        } catch (error) {
-          if (!error.deliveryUnknown) throw error;
-          deliveryError = error;
-        }
-        let receipt;
-        try {
-          receipt = await call("launchReceipt", { sessionId, token: plan.token });
-        } catch {
-        }
-        if (deliveryError && !receipt?.jobId && !receipt?.flowId) throw deliveryError;
+          ]),
+          () => call("launchReceipt", { sessionId, token: plan.token })
+        );
         const view = launchView(
           result ?? { kind: "success", text: "已收到后台任务回执" },
           receipt ?? {}
@@ -2605,7 +2638,7 @@ function installRunHistory(ctx, call) {
       scope,
       bind(initialPlan),
       continuation,
-      async (previousToken) => bind(await prepare(previousToken)),
+      async (previousToken, routes) => bind(await prepare(previousToken, routes)),
       () => history(sessionId)
     );
   }
@@ -2705,16 +2738,51 @@ function installRunHistory(ctx, call) {
 }
 
 // route-compatibility.js
+var customClaudeEfforts = (
+  /** @type {const} */
+  [
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "ultracode"
+  ]
+);
+var backendPrefix = "sihq-backend:";
 var readonlyPreset = "sihq-readonly";
-function supportsRoute(base, route, read, named = true) {
-  if (!base || base.registered === false || read !== void 0 && !(read ? base.read : base.develop))
-    return false;
-  if (route.product && route.product !== base.product) return false;
+var readonlyBackend = "sihq-codex-readonly";
+function routeProblem(base, route, read, { named = true, checkPresets = true, allowOffline = false } = {}) {
+  const name = base?.name ?? route.backend;
+  if (base?.backendStatus === "conflict") return "后端注册名已被其他 provider 占用：" + name;
+  if (read === false && name === readonlyBackend)
+    return "开发步骤需要工作区写权限，不能使用只读后端 " + name;
+  if (name === readonlyBackend && route.provider) return "只读 Codex 的模型供应商由 Codex CLI 管理";
+  if (read && name?.startsWith(backendPrefix))
+    return "自定义进程后端无法强制只读，请用于开发步骤：" + name;
+  if (name?.startsWith(backendPrefix) && (route.model || route.provider || route.reasoningEffort || route.agentPreset))
+    return name + " 的模型和权限选项由后端定义";
+  if (!base || base.registered === false)
+    return allowOffline ? void 0 : "当前 DSH profile 未注册子 Agent provider “" + name + "”。请在插件页启用或更正其注册名。";
+  if (route.product && route.product !== base.product)
+    return "产品后端绑定已变化，请重新选择基础后端";
   const preset = route.agentPreset;
-  if (preset && (!base.agentPreset || !base.presets?.some((p) => p.id === preset && !p.broken) || read !== void 0 && read !== (preset === readonlyPreset)))
-    return false;
-  if (route.provider && (base.product || base.name === "sihq-codex-readonly")) return false;
-  return !(route.provider || route.model || route.reasoningEffort) || !!base.modelOverride || named && !!base.product;
+  if (preset) {
+    if (!base.agentPreset) return name + " 不支持独立指定 DSH Agent 预设";
+    if (read !== void 0 && read !== (preset === readonlyPreset))
+      return read ? "只读步骤只接受 " + readonlyPreset + " 预设，请为开发预设选择开发步骤。" : "只读 Agent 预设不能用于开发步骤。";
+    if (checkPresets && !base.presets?.some((p) => p.id === preset && !p.broken))
+      return "DSH Agent 预设不可用：" + preset;
+  }
+  if (read && !base.read)
+    return base.readRestriction || name + " 无法逐次指定只读预设。计划和审查可选择 spawn 或 " + readonlyBackend;
+  if (read === false && !base.develop) return base.restriction || name + " 无法用于开发步骤";
+  if (route.provider && base.product) return "产品后端的模型供应商由产品管理";
+  if ((route.provider || route.model || route.reasoningEffort) && !base.modelOverride && !(named && base.product))
+    return name + " 从 provider 自身配置读取模型，请清空该角色的模型覆盖。";
+}
+function supportsRoute(base, route, read, named = true) {
+  return !routeProblem(base, route, read, { named });
 }
 var instanceSettingKeys = [
   "backend",
@@ -2724,11 +2792,20 @@ var instanceSettingKeys = [
   "product",
   "agentPreset"
 ];
-function sameInstanceRoute(a, b) {
-  return !!a && !!b && instanceSettingKeys.every((key) => (a[key] || "") === (b[key] || ""));
+function instanceProblem(providers, route, refs) {
+  const base = providers.find((p) => p.name === route.backend);
+  const problem = routeProblem(base, route, void 0);
+  if (problem) return problem;
+  for (const ref of refs) {
+    const mismatch = routeProblem(base, route, ref.read);
+    if (mismatch) return ref.label + "：" + mismatch;
+  }
+}
+function compatibleInstance(providers, route, refs) {
+  return !instanceProblem(providers, route, refs);
 }
 
-// client/drafts.js
+// terminal/config-receipt.js
 var record = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
 function sameDraftValue(a, b) {
   if (Object.is(a, b)) return true;
@@ -2738,6 +2815,54 @@ function sameDraftValue(a, b) {
   const keys = Object.keys(a).filter((key) => a[key] !== void 0);
   return keys.length === Object.keys(b).filter((key) => b[key] !== void 0).length && keys.every((key) => sameDraftValue(a[key], b[key]));
 }
+var listFields = { templates: "workflows", agentInstances: "agents", customBackends: "backends" };
+var rowId = (row) => typeof row?.id === "string" ? row.id.trim() : "";
+function groupRows(rows) {
+  const groups = /* @__PURE__ */ new Map();
+  for (const row of rows) {
+    const id = rowId(row);
+    if (!groups.has(id)) groups.set(id, []);
+    groups.get(id).push(row);
+  }
+  return groups;
+}
+async function commitSettings({ ops, targets, revision, mutate, readSnapshot }) {
+  try {
+    const saved = await mutate(ops, revision);
+    return { status: "committed", revision: saved?.revision };
+  } catch (error) {
+    if (error.deliveryUnknown === false || error.code?.startsWith?.("settings/") || [400, 401, 403, 409, 422].includes(error.status))
+      throw error;
+    let snapshot;
+    try {
+      snapshot = await readSnapshot();
+    } catch {
+      throw Object.assign(
+        new Error("提交回执丢失，暂时无法核实。请重新连接后读取配置。", { cause: error }),
+        { code: "sihq/config-unconfirmed" }
+      );
+    }
+    const matches = ops.every(({ path: [key], value }) => {
+      const current = Object.hasOwn(listFields, key) ? snapshot[listFields[key]] : key === "selectedTemplate" ? snapshot.selected : snapshot.builtin[key];
+      const ids = targets?.[key];
+      if (!ids) return sameDraftValue(current, value);
+      if (!Array.isArray(current)) return false;
+      const actual = groupRows(current), expected = groupRows(value);
+      return ids.every((id) => sameDraftValue(actual.get(id), expected.get(id)));
+    });
+    if (!matches || snapshot.revision <= revision)
+      throw Object.assign(
+        new Error("提交回执丢失，读回的配置与请求或预期版本有差异。请核对当前配置后再提交。", {
+          cause: error
+        }),
+        { code: "sihq/config-differs" }
+      );
+    return { status: "matched", revision: snapshot.revision };
+  }
+}
+
+// client/drafts.js
+var record2 = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
 var projection = (obj, keys) => Object.fromEntries(keys.filter((key) => obj[key] !== void 0).map((key) => [key, obj[key]]));
 function mergeDraft(base, mine, current, choice = "mine") {
   const conflicts = [];
@@ -2774,7 +2899,9 @@ function mergeDraft(base, mine, current, choice = "mine") {
         return ids.map((id) => result2.get(id));
       }
     }
-    if (!record(before) || !record(local) || !record(remote)) return conflict(path, local, remote);
+    if (!record2(before) || !record2(local) || !record2(remote)) return conflict(path, local, remote);
+    if (path.length === 0 && (before.type === "acp" || before.type === "claude-code") && local.type !== remote.type)
+      return conflict(path, local, remote);
     const keys = /* @__PURE__ */ new Set([...Object.keys(before), ...Object.keys(local), ...Object.keys(remote)]);
     const result = [];
     const groups = [];
@@ -2801,9 +2928,12 @@ function mergeDraft(base, mine, current, choice = "mine") {
 function workflowDraft(edit, latest, id, choice) {
   if (!edit) return { value: latest, conflicts: [] };
   if (id === defaultWorkflowId) {
-    const keys = [...Object.keys(defaultRoleFields), "maxRepairs", "reviewPolicy"];
-    const roles2 = (config) => projection(config, keys);
-    const merged2 = mergeDraft(roles2(edit.base), roles2(edit.value), roles2(latest), choice);
+    const merged2 = mergeDraft(
+      builtinSettings(edit.base),
+      builtinSettings(edit.value),
+      builtinSettings(latest),
+      choice
+    );
     return { ...merged2, value: { ...latest, ...merged2.value } };
   }
   const byId = (config) => config.templates.find((row) => workflowRowId(row) === id);
@@ -2829,11 +2959,11 @@ function ProviderPicker({ value, set, providers, readOnly, title = "执行者" }
       !active && h("option", { value, disabled: true }, value + "（尚未检测到）"),
       providers.map((p) => {
         const usable = readOnly ? p.read : p.develop;
-        const detail = p.registered === false ? "未注册" : usable ? readOnly ? "只读" : "开发" : readOnly ? p.readRestriction || "无法强制只读" : p.restriction || "仅支持只读";
+        const detail = p.registered === false ? p.restriction || "未注册" : usable ? readOnly ? "只读" : "开发" : readOnly ? p.readRestriction || "无法强制只读" : p.restriction || "仅支持只读";
         return h(
           "option",
           { key: p.name, value: p.name, disabled: !usable },
-          (p.instance ? "实例 · " + p.instance.name : agentName(p.name)) + " · " + detail
+          (p.instance ? "实例 · " + p.instance.name : p.label ?? agentName(p.name)) + " · " + detail
         );
       })
     )
@@ -2935,12 +3065,11 @@ function ModelFields({
     effectiveModel,
     canSet && !cli && !!effectiveProvider && !!effectiveModel
   );
-  if (base?.instance) return h("small", null, "实例设置：" + instanceSummary(base.instance));
   if (!canSet)
     return h(
       "small",
       null,
-      "模型和思考强度沿用执行者「" + backend + "」的实例配置。",
+      base?.instance ? "实例设置：" + instanceSummary(base.instance) : "模型和思考强度沿用执行者「" + backend + "」的实例配置。",
       (provider || model || reasoningEffort) && h(
         "button",
         {
@@ -3086,7 +3215,6 @@ function InstanceDetails({ instance, refs, check, edit, remove, writable, busy }
 function InstanceManager({
   config,
   entries,
-  rpc,
   revision,
   writable,
   busy,
@@ -3096,7 +3224,7 @@ function InstanceManager({
   refreshProviders,
   instanceCheck,
   modelChoices,
-  write,
+  writeChange,
   back,
   notice,
   notify
@@ -3106,7 +3234,6 @@ function InstanceManager({
   const [replacement, setReplacement] = import_react14.default.useState("");
   const rawRows = config.agentInstances;
   const rows = entries.flatMap((row) => row.instance ? [row.instance] : []);
-  const indexOfInstance = (id) => entries.find((row) => row.instance?.id === id)?.index;
   const target = deleting && rows.find((i) => i.id === deleting.id);
   const used = target ? usages(config, instanceKey(target.id)) : [];
   const currentItem = draft && rows.find((row) => row.id === draft.value.id);
@@ -3133,69 +3260,26 @@ function InstanceManager({
     }));
   }
   function compatible(route, refs2) {
-    const base = providers.find((p) => p.name === route.backend);
-    return supportsRoute(base, route, void 0) && refs2.every((ref) => supportsRoute(base, route, ref.read));
+    return compatibleInstance(providers, route, refs2);
   }
   async function save() {
     if (stale || !merged?.value) return;
     const i = merged.value;
-    const name = i.name.trim(), base = providers.find((p) => p.name === i.backend);
-    const index = indexOfInstance(i.id);
-    if (!name || name.length > 80 || rawRows.some(
-      (row, n) => n !== index && typeof row?.name === "string" && row.name.trim() === name
-    )) {
-      notify("请填写唯一的实例名称，最多 80 个字符。");
-      return;
-    }
-    const refs2 = usages(config, instanceKey(i.id));
-    const unchangedRoute = sameInstanceRoute(currentItem, i);
-    if (!unchangedRoute && i.product && i.product !== base?.product) {
-      notify("产品后端绑定已变化，请重新选择基础后端。");
-      return;
-    }
-    if (!unchangedRoute && !compatible(i, refs2)) {
-      notify("请核对后端是否启用，以及模型覆盖、DSH 预设与步骤读写权限是否兼容。");
-      return;
-    }
-    if (!unchangedRoute && i.reasoningEffort && !i.model && !base?.routeDefaults?.model) {
-      notify("选择模型后再设置思考强度。");
-      return;
-    }
-    const product = unchangedRoute ? i.product : base?.product;
-    const item = {
-      id: i.id,
-      name,
-      backend: i.backend,
-      ...product && { product }
-    };
-    for (const k of ["provider", "model", "reasoningEffort", "agentPreset"])
-      if (i[k]?.trim()) item[k] = i[k].trim();
-    const next = [...rawRows];
-    if (index === void 0) {
-      if (entries.some((row) => row.id === i.id)) {
-        notify("该 ID 已存在于需要修复的实例中。请先修复该实例。");
-        return;
-      }
-      next.push(item);
-    } else next[index] = item;
-    if (await write(
-      [{ op: "set", path: ["agentInstances"], value: next }],
+    if (await writeChange(
+      { kind: "agent", op: draft.base ? "update" : "create", id: i.id, value: i },
       revision,
-      "已保存「" + name + "」。"
+      "已保存「" + i.name.trim() + "」。"
     ))
       setDraft(null);
   }
   async function remove() {
     if (stale || !target) return;
-    const next = rows.filter((i) => i.id !== target.id);
-    if (used.length && !next.some((i) => i.id === replacement && compatible(i, used))) return;
-    const index = indexOfInstance(target.id);
-    if (index === void 0) return;
-    const ops = [
-      { op: "set", path: ["agentInstances"], value: rawRows.filter((_, n) => n !== index) }
-    ];
-    ops.push(...replaceUsages(config, used, instanceKey(replacement)));
-    if (await write(ops, deleting.revision, "已删除「" + target.name + "」。")) setDeleting(null);
+    if (await writeChange(
+      { kind: "agent", op: "delete", id: target.id, ...used.length && { replacement } },
+      deleting.revision,
+      "已删除「" + target.name + "」。"
+    ))
+      setDeleting(null);
   }
   const v = merged?.value ?? draft?.value;
   const refs = v ? usages(config, instanceKey(v.id)) : [];
@@ -3204,23 +3288,8 @@ function InstanceManager({
   const presets = backend?.presets ?? [];
   const selectedPreset = presets.find((p) => p.id === v?.agentPreset);
   async function repair(row, value, expected) {
-    const next = [...rawRows];
-    if (value === void 0) next.splice(row.index, 1);
-    else
-      next[row.index] = await rpc("validateInstanceRepair", {
-        rows: rawRows,
-        index: row.index,
-        value
-      });
-    if (row.id && !next.some((i) => typeof i?.id === "string" && i.id.trim() === row.id)) {
-      const refs2 = usages(config, instanceKey(row.id));
-      if (refs2.length)
-        throw new Error(
-          "仍被以下步骤引用，请保留原 ID 或先更换步骤的执行者：" + refs2.map((r) => r.label).join("、")
-        );
-    }
-    return write(
-      [{ op: "set", path: ["agentInstances"], value: next }],
+    return writeChange(
+      { kind: "agent", op: "repair", index: row.index, value },
       expected,
       value === void 0 ? "已删除此项实例。" : "已修复此项实例。"
     );
@@ -3358,11 +3427,15 @@ function InstanceManager({
             "aria-label": agentName(p.name),
             style: panelStyle
           },
-          h("strong", null, agentName(p.name)),
+          h("strong", null, p.label ?? agentName(p.name)),
           h(
             "small",
             null,
-            p.name + " · " + [p.registered === false && "未注册", p.read && "只读步骤", p.develop && "开发步骤"].filter(Boolean).join("、")
+            p.name + " · " + [
+              p.registered === false && (p.restriction || "未注册"),
+              p.read && "只读步骤",
+              p.develop && "开发步骤"
+            ].filter(Boolean).join("、")
           ),
           p.restriction && h("small", null, p.restriction),
           direct.length > 0 && h("span", null, "直接使用：" + direct.map((u) => u.label).join("、")),
@@ -3424,7 +3497,7 @@ function InstanceManager({
                 value: p.name,
                 disabled: !compatible({ backend: p.name }, refs)
               },
-              agentName(p.name)
+              p.label ?? agentName(p.name)
             )
           )
         )
@@ -3500,9 +3573,357 @@ function InstanceManager({
   );
 }
 
+// client/backend-manager.js
+var import_react15 = __toESM(require("react"), 1);
+var initial = () => ({
+  id: "",
+  name: "",
+  type: "acp",
+  command: "",
+  args: [],
+  permission: "reject",
+  model: "",
+  effort: "",
+  permissionMode: "dontAsk",
+  allowedTools: [],
+  variables: []
+});
+function editValue(row) {
+  const { env, envFrom, ...fields } = row;
+  return {
+    ...initial(),
+    ...fields,
+    variables: ["env", "envFrom"].flatMap(
+      (source) => Object.entries((source === "env" ? env : envFrom) ?? {}).map(([key, value]) => ({
+        source,
+        key,
+        value
+      }))
+    )
+  };
+}
+function definition(form) {
+  const env = /* @__PURE__ */ Object.create(null), envFrom = /* @__PURE__ */ Object.create(null);
+  const names = /* @__PURE__ */ new Set();
+  for (const { source, key, value } of form.variables) {
+    if (!key.trim() || names.has(key.trim().toUpperCase()))
+      throw new Error("请填写不同的环境变量名");
+    names.add(key.trim().toUpperCase());
+    (source === "env" ? env : envFrom)[key.trim()] = value;
+  }
+  const base = { id: form.id.trim(), name: form.name.trim(), type: form.type, env, envFrom };
+  return form.type === "acp" ? { ...base, command: form.command, args: form.args, permission: form.permission } : {
+    ...base,
+    ...form.command.trim() && { command: form.command },
+    ...form.model.trim() && { model: form.model },
+    ...form.effort && { effort: form.effort },
+    permissionMode: form.permissionMode,
+    allowedTools: form.allowedTools
+  };
+}
+function field(label, control) {
+  return h(
+    "label",
+    { style: { display: "grid", gap: 4 } },
+    label,
+    import_react15.default.cloneElement(control, { "aria-label": label })
+  );
+}
+function select(value, options, change) {
+  return h(
+    "select",
+    { value, onChange: (e) => change(e.target.value) },
+    options.map(([key, label]) => h("option", { key, value: key }, label))
+  );
+}
+function BackendManager({
+  rows,
+  entries,
+  providers,
+  revision,
+  writable,
+  busy,
+  writeChange,
+  notice,
+  notify,
+  back
+}) {
+  const [draft, setDraft] = import_react15.default.useState(null);
+  const [deleting, setDeleting] = import_react15.default.useState(null);
+  const id = draft?.value.id.trim();
+  const matching = id ? rows.filter((row) => row?.id === id) : [];
+  const current = draft?.base && matching.length === 1 ? editValue(matching[0]) : void 0;
+  const merged = draft && mergeDraft(draft.base, draft.value, current);
+  const form = merged?.value ?? draft?.value;
+  function resolve(choice) {
+    const value = mergeDraft(draft.base, draft.value, current, choice).value;
+    setDraft(value ? { base: current, value } : null);
+  }
+  function edit(key, value) {
+    setDraft({ base: current, value: { ...form, [key]: value } });
+  }
+  function input(key, options = {}) {
+    return h("input", { value: form[key], onChange: (e) => edit(key, e.target.value), ...options });
+  }
+  function list(key, label, add) {
+    const values = form[key];
+    return h(
+      "fieldset",
+      null,
+      h("legend", null, label),
+      values.map(
+        (value, i) => h(
+          Actions,
+          { key: i },
+          h("input", {
+            "aria-label": label + " " + (i + 1),
+            value,
+            onChange: (e) => edit(
+              key,
+              values.map((v, j) => j === i ? e.target.value : v)
+            )
+          }),
+          button(
+            "移除",
+            () => edit(
+              key,
+              values.filter((_, j) => j !== i)
+            )
+          )
+        )
+      ),
+      button(add, () => edit(key, [...values, ""]))
+    );
+  }
+  function begin(row) {
+    const base = row ? editValue(row) : void 0;
+    setDraft({ base, value: base ?? initial() });
+    setDeleting(null);
+    notify("");
+  }
+  async function save() {
+    try {
+      const value = definition(form);
+      if (await writeChange(
+        { kind: "backend", op: draft.base ? "update" : "create", id: value.id, value },
+        revision,
+        "后端已保存，可以在 Agent 实例和开发步骤中选择。"
+      ))
+        setDraft(null);
+    } catch (e) {
+      notify(e.message);
+    }
+  }
+  return h(
+    "section",
+    { style: { display: "grid", gap: 10, maxWidth: 760 } },
+    h(Actions, null, h("h3", null, "自定义后端"), button("返回工作流", back, busy || !!form)),
+    notice && h("p", { role: "status" }, notice),
+    !form && h(
+      import_react15.default.Fragment,
+      null,
+      h("p", null, "后端决定如何启动程序；Agent 实例和工作流可以复用同一后端。"),
+      button("新建后端", () => begin(null), busy || !writable, { variant: "outline" }),
+      ...entries.map((entry) => {
+        const row = rows[entry.index];
+        if (entry.diagnostic)
+          return h(RowRepair, {
+            key: "row-" + entry.index,
+            title: "第 " + (entry.index + 1) + " 行 · " + entry.name,
+            noun: "后端",
+            raw: row,
+            diagnostic: entry.diagnostic,
+            revision,
+            disabled: busy || !writable,
+            deleteText: "删除这行后端配置？",
+            openEditor: void 0,
+            transform: void 0,
+            helperLabel: void 0,
+            save: (value, version) => writeChange(
+              {
+                kind: "backend",
+                op: "repair",
+                index: entry.index,
+                ...value !== void 0 && { value }
+              },
+              version,
+              "后端配置已更新。"
+            )
+          });
+        if (!row || row.id !== entry.id) return null;
+        const provider = providers.find((p) => p.name === backendPrefix + row.id);
+        return h(
+          "article",
+          { key: row.id, style: panelStyle },
+          h("strong", null, row.name),
+          provider?.backendStatus === "conflict" && h("p", { role: "alert" }, provider.restriction),
+          h("small", null, row.id + " · " + (row.type === "acp" ? "ACP" : "Claude Code")),
+          h(
+            Actions,
+            null,
+            button(writable ? "编辑" : "查看", () => begin(row), busy),
+            button("删除", () => setDeleting({ id: row.id, revision }), busy || !writable)
+          ),
+          deleting?.id === row.id && h(
+            Actions,
+            null,
+            "删除「" + row.name + "」？",
+            button("取消", () => setDeleting(null), busy),
+            button(
+              "确认删除",
+              async () => {
+                if (await writeChange(
+                  { kind: "backend", id: row.id, op: "delete" },
+                  deleting.revision,
+                  "后端已删除。"
+                ))
+                  setDeleting(null);
+              },
+              busy
+            )
+          )
+        );
+      })
+    ),
+    form && h(
+      import_react15.default.Fragment,
+      null,
+      h(
+        "fieldset",
+        {
+          disabled: busy || !writable || !merged.value || !!merged.conflicts.length,
+          style: panelStyle
+        },
+        h("legend", null, draft.base ? "编辑后端" : "新建后端"),
+        field("后端名称", input("name")),
+        field("后端 ID", input("id", { disabled: !!draft.base, placeholder: "如 antigravity" })),
+        field(
+          "后端类型",
+          select(
+            form.type,
+            [
+              ["acp", "ACP 兼容程序"],
+              ["claude-code", "Claude Code"]
+            ],
+            (v) => edit("type", v)
+          )
+        ),
+        field(
+          form.type === "acp" ? "ACP 可执行程序" : "Claude CLI 可执行文件（留空使用 SDK 自带版本）",
+          input("command")
+        ),
+        form.type === "acp" ? h(
+          import_react15.default.Fragment,
+          null,
+          list("args", "启动参数（按顺序）", "添加参数"),
+          field(
+            "ACP 权限请求",
+            select(
+              form.permission,
+              [
+                ["reject", "自动拒绝"],
+                ["allow", "自动允许"]
+              ],
+              (v) => edit("permission", v)
+            )
+          )
+        ) : h(
+          import_react15.default.Fragment,
+          null,
+          field("Claude 模型", input("model", { placeholder: "沿用 Claude 默认模型" })),
+          field(
+            "思考模式",
+            select(
+              form.effort,
+              [["", "沿用默认"], ...customClaudeEfforts.map((v) => [v, v])],
+              (v) => edit("effort", v)
+            )
+          ),
+          field(
+            "Claude 权限模式",
+            select(
+              form.permissionMode,
+              ["dontAsk", "acceptEdits", "auto"].map((v) => [v, v]),
+              (v) => edit("permissionMode", v)
+            )
+          ),
+          list("allowedTools", "预授权工具（如 Workflow）", "添加工具")
+        ),
+        h(
+          "fieldset",
+          null,
+          h("legend", null, "子进程环境变量"),
+          h("small", null, "固定值会保存在配置中。密钥请选“引用宿主变量”，填写变量名。"),
+          ...form.variables.map((item, i) => {
+            const update = (k, v) => edit(
+              "variables",
+              form.variables.map((x, j) => j === i ? { ...x, [k]: v } : x)
+            );
+            return h(
+              Actions,
+              { key: i },
+              h("input", {
+                "aria-label": "子进程变量名",
+                value: item.key,
+                onChange: (e) => update("key", e.target.value)
+              }),
+              select(
+                item.source,
+                [
+                  ["env", "固定值"],
+                  ["envFrom", "引用宿主变量"]
+                ],
+                (v) => update("source", v)
+              ),
+              h("input", {
+                "aria-label": item.source === "env" ? "变量值" : "宿主变量名",
+                value: item.value,
+                onChange: (e) => update("value", e.target.value)
+              }),
+              button(
+                "移除",
+                () => edit(
+                  "variables",
+                  form.variables.filter((_, j) => j !== i)
+                )
+              )
+            );
+          }),
+          button(
+            "添加变量",
+            () => edit("variables", [...form.variables, { source: "env", key: "", value: "" }])
+          )
+        )
+      ),
+      !merged.value && !merged.conflicts.length && h("p", { role: "alert" }, "这个后端已在其他窗口删除。"),
+      merged.conflicts.length > 0 && h(DraftConflicts, { conflicts: merged.conflicts, resolve, disabled: busy || !writable }),
+      h(
+        Actions,
+        null,
+        button(
+          "保存后端",
+          save,
+          busy || !writable || !!merged.conflicts.length || !merged.value,
+          {
+            variant: "outline"
+          }
+        ),
+        button(
+          "取消",
+          () => {
+            setDraft(null);
+            notify("");
+          },
+          busy
+        )
+      )
+    )
+  );
+}
+
 // client/workflow-editor.js
 var import_dsh_client_ui_primitives5 = require("@deepseek-ai/dsh-client-ui-primitives");
-var import_react15 = __toESM(require("react"), 1);
+var import_react16 = __toESM(require("react"), 1);
 var instructionExamples = {
   develop: [
     [
@@ -3539,12 +3960,12 @@ function ReviewPolicyField({ value, onChange }) {
   );
 }
 function StepPreview({ template, step, load }) {
-  const [open, setOpen] = import_react15.default.useState(false);
-  const [references, setReferences] = import_react15.default.useState(false);
+  const [open, setOpen] = import_react16.default.useState(false);
+  const [references, setReferences] = import_react16.default.useState(false);
   const humanReturn = !step.parallelGroup && template.steps.slice(template.steps.indexOf(step) + 1).some((s) => s.kind === "approval");
   const recheck = step.kind === "review" && step.reviewPolicy === "blocking";
-  const [repair, setRepair] = import_react15.default.useState("");
-  const [result, setResult] = import_react15.default.useState(null);
+  const [repair, setRepair] = import_react16.default.useState("");
+  const [result, setResult] = import_react16.default.useState(null);
   const returns = template.steps.filter((s) => s.returnTo === step.id && s.maxRepairs > 0);
   const payload = JSON.stringify({
     step: {
@@ -3566,7 +3987,7 @@ function StepPreview({ template, step, load }) {
     scenario: repair,
     references
   });
-  import_react15.default.useEffect(() => {
+  import_react16.default.useEffect(() => {
     if (!open) return;
     let active = true;
     load(JSON.parse(payload)).then((data) => {
@@ -3616,7 +4037,7 @@ function StepPreview({ template, step, load }) {
         "包含启动时选取的参考资料"
       ),
       result?.payload !== payload ? "正在生成预览…" : result.error ? h("p", { role: "alert" }, result.error) : h(
-        import_react15.default.Fragment,
+        import_react16.default.Fragment,
         null,
         h("pre", { style: preStyle }, result.prompt),
         h(
@@ -3641,7 +4062,7 @@ function TemplateEditor({
   providers,
   modelChoices
 }) {
-  const [removing, setRemoving] = import_react15.default.useState(null);
+  const [removing, setRemoving] = import_react16.default.useState(null);
   const btn = (label2, action, off = false, props = {}) => button(label2, action, disabled || off, props);
   const label = (text, element) => h("label", { style: { display: "grid", gap: 3 } }, text, element);
   const input = (value, set, props = {}) => h("input", {
@@ -3650,7 +4071,7 @@ function TemplateEditor({
     ...props
   });
   const option = (value, text) => h("option", { key: value, value }, text);
-  const select = (value, set, options) => h("select", { value, onChange: (e) => set(e.target.value) }, options);
+  const select2 = (value, set, options) => h("select", { value, onChange: (e) => set(e.target.value) }, options);
   function changeKind(step, kind2) {
     const values = {
       kind: kind2,
@@ -3834,7 +4255,7 @@ function TemplateEditor({
         ),
         label(
           "步骤类型",
-          select(
+          select2(
             s.kind,
             (kind2) => changeKind(s, kind2),
             Object.entries(kinds).map(
@@ -3921,7 +4342,7 @@ function TemplateEditor({
         }),
         conditionSources.length > 0 && label(
           "执行条件",
-          select(
+          select2(
             s.when?.source ?? "",
             (id) => {
               if (!id) {
@@ -3941,7 +4362,7 @@ function TemplateEditor({
         ),
         conditionSource && label(
           "满足以下结果时执行",
-          select(
+          select2(
             s.when.equals,
             (equals) => patch({ when: { ...s.when, equals } }),
             Object.entries(outcomes[conditionSource.kind]).map(([k, name]) => option(k, name))
@@ -3986,7 +4407,7 @@ function TemplateEditor({
         ),
         canReturnToDeveloper(s.kind) && !s.parallelGroup && !conditionalUsers.length && label(
           s.kind === "verify" ? "验证失败时退回" : "发现缺陷时退回",
-          select(
+          select2(
             s.returnTo ?? "",
             (v) => patch({
               returnTo: v || void 0,
@@ -4000,7 +4421,7 @@ function TemplateEditor({
         ),
         s.returnTo && label(
           "该步骤最多退回次数",
-          select(
+          select2(
             s.maxRepairs,
             (n) => patch({ maxRepairs: Number(n) }),
             [0, 1, 2].map((n) => option(n, n))
@@ -4054,7 +4475,7 @@ function TemplateEditor({
 }
 
 // client/settings.js
-var import_react16 = __toESM(require("react"), 1);
+var import_react17 = __toESM(require("react"), 1);
 function Settings({
   rpc,
   scope,
@@ -4067,30 +4488,31 @@ function Settings({
   editor,
   clearTrial
 }) {
-  const snapshot = import_react16.default.useSyncExternalStore(
-    import_react16.default.useCallback((listener) => scope.subscribe(listener), [scope]),
-    import_react16.default.useCallback(() => scope.getSnapshot(), [scope])
+  const snapshot = import_react17.default.useSyncExternalStore(
+    import_react17.default.useCallback((listener) => scope.subscribe(listener), [scope]),
+    import_react17.default.useCallback(() => scope.getSnapshot(), [scope])
   );
-  const [edit, setEdit] = import_react16.default.useState(editor.edit);
-  const [committing, setSaving] = import_react16.default.useState(false);
-  const [validating, setValidating] = import_react16.default.useState(false);
+  const [edit, setEdit] = import_react17.default.useState(editor.edit);
+  const [committing, setSaving] = import_react17.default.useState(false);
+  const [validating, setValidating] = import_react17.default.useState(false);
   const saving = committing || validating;
-  const [notice, setNotice] = import_react16.default.useState("");
+  const [notice, setNotice] = import_react17.default.useState("");
   const latest = { ...defaults, ...snapshot.value };
-  const [editingId, setEditing] = import_react16.default.useState(editor.selection);
+  const [editingId, setEditing] = import_react17.default.useState(editor.selection);
   const merged = workflowDraft(edit, latest, editingId);
   const draft = merged.value;
-  import_react16.default.useEffect(() => {
+  import_react17.default.useEffect(() => {
     editor.edit = edit;
     editor.selection = editingId;
   }, [editor, edit, editingId]);
   const editing = editingId && (editingId === "siliconhq" || draft.templates.some((t) => workflowRowId(t) === editingId)) ? editingId : null;
   const template = draft.templates.find((t) => workflowRowId(t) === editing);
-  const [discarding, setDiscarding] = import_react16.default.useState(false);
-  const [catalogProviders, setProviders] = import_react16.default.useState(null);
-  const [workflowCatalog, setWorkflowCatalog] = import_react16.default.useState(null);
+  const [discarding, setDiscarding] = import_react17.default.useState(false);
+  const [catalogProviders, setProviders] = import_react17.default.useState(null);
+  const [workflowCatalog, setWorkflowCatalog] = import_react17.default.useState(null);
   const bases = catalogProviders ?? [];
-  const [manage, setManage] = import_react16.default.useState(false);
+  const [manage, setManage] = import_react17.default.useState(false);
+  const [backendsOpen, setBackendsOpen] = import_react17.default.useState(false);
   const instanceEntries = workflowCatalog?.instanceEntries ?? [];
   const validInstances = instanceEntries.flatMap((row) => row.instance ? [row.instance] : []);
   const providers = [
@@ -4108,20 +4530,21 @@ function Settings({
     }),
     ...bases
   ];
-  const [providerError, setProviderError] = import_react16.default.useState("");
-  const [catalogError, setCatalogError] = import_react16.default.useState("");
-  const [reload, setReload] = import_react16.default.useState(0);
-  import_react16.default.useEffect(() => {
+  const [providerError, setProviderError] = import_react17.default.useState("");
+  const [catalogError, setCatalogError] = import_react17.default.useState("");
+  const [reload, setReload] = import_react17.default.useState(0);
+  import_react17.default.useEffect(() => {
     let generation = 0;
     const load = () => {
       const request = ++generation;
-      return catalog(latest.agentInstances).then((data) => {
+      return catalog(latest.agentInstances, latest.customBackends).then((data) => {
         if (request === generation) {
           setWorkflowCatalog({
             revision: snapshot.revision,
             templates: data.templates,
             diagnostics: data.diagnostics ?? [],
-            instanceEntries: data.instanceEntries
+            instanceEntries: data.instanceEntries,
+            backendEntries: data.backendEntries
           });
           setCatalogError("");
         }
@@ -4136,8 +4559,8 @@ function Settings({
       window.removeEventListener("focus", load);
     };
   }, [catalog, reload, snapshot.revision]);
-  const needsProviders = !!editing || manage;
-  import_react16.default.useEffect(() => {
+  const needsProviders = !!editing || manage || backendsOpen;
+  import_react17.default.useEffect(() => {
     if (!needsProviders) return;
     let generation = 0;
     const load = async () => {
@@ -4205,19 +4628,36 @@ function Settings({
       value: { ...latest, templates: [...latest.templates, next] }
     });
   }
-  async function write(ops, revision, message) {
+  async function write(ops, revision, message, changes = void 0, targets = void 0) {
     if (committing || !snapshot.writable) return false;
     setSaving(true);
     try {
-      await scope.mutate(ops, revision);
-      setNotice(message);
+      let warnings;
+      if (changes)
+        ({ ops, warnings, targets } = await rpc("prepareChanges", { revision, changes }));
+      if (ops.length) {
+        const result = await commitSettings({
+          ops,
+          revision,
+          targets,
+          mutate: (ops2, expected) => scope.mutate(ops2, expected),
+          readSnapshot: () => rpc("configSnapshot")
+        });
+        if (result.status === "matched") message = "提交回执丢失，已读回确认当前配置符合请求。";
+      }
+      setNotice([message, ...warnings ?? []].join(" "));
       return true;
     } catch (error) {
-      setNotice("保存失败：" + error.message);
+      setNotice(
+        error.code?.startsWith("sihq/config-") ? error.message : "保存失败：" + error.message
+      );
       return false;
     } finally {
       setSaving(false);
     }
+  }
+  function writeChange(change2, revision, message) {
+    return write([], revision, message, [change2]);
   }
   function unavailable(flow) {
     const routes = flow ? flow.steps.filter(isAgentStep).map((s) => [s.name, s.backend, s.kind !== "develop"]) : [...roles, "feedback"].map((role) => [
@@ -4230,22 +4670,32 @@ function Settings({
       return (read ? entry?.read : entry?.develop) ? [] : [label + "（" + backendKey(backend) + "）"];
     });
   }
-  function builtinDraft() {
-    const { templates, selectedTemplate, agentInstances, ...settings } = draft;
-    return settings;
+  function workflowChange(value) {
+    const exists = !template || latest.templates.some((t) => workflowRowId(t) === editing);
+    return { kind: "workflow", op: exists ? "update" : "create", id: editing, value };
   }
   async function tryDraft() {
     if (stale || saving) return;
     setValidating(true);
     try {
-      const normalized = template && await rpc("validateTemplate", { template });
-      const trial = normalized ? { template: normalized, maxRepairs: draft.maxRepairs, reviewPolicy: draft.reviewPolicy } : builtinDraft();
-      if (!normalized) await rpc("validateRoles", trial);
+      const change2 = workflowChange(template ?? builtinSettings(draft));
+      const { ops, warnings = [] } = await rpc("prepareChanges", {
+        revision: snapshot.revision,
+        changes: [change2]
+      });
+      const templates = ops.find((op) => op.path[0] === "templates")?.value ?? latest.templates;
+      const normalized = template && templates.find((row) => workflowRowId(row) === editing);
+      const trial = normalized ? { template: normalized, maxRepairs: draft.maxRepairs, reviewPolicy: draft.reviewPolicy } : change2.value;
       const missing = unavailable(normalized);
       if (catalogProviders && missing.length)
         throw new Error("后端未就绪：" + missing.join("、") + "。请启用或更换执行者后试用。");
       stageTrial(editing, trial, validInstances);
-      setNotice("草稿可试用。回到目标项目的聊天，输入 /sihq，选择带「草稿」标记的流程。");
+      setNotice(
+        [
+          "草稿可试用。回到目标项目的聊天，输入 /sihq，选择带「草稿」标记的流程。",
+          ...warnings
+        ].join(" ")
+      );
     } catch (error) {
       setNotice(error.message);
     } finally {
@@ -4256,23 +4706,11 @@ function Settings({
     if (!edit || stale || saving) return;
     setValidating(true);
     try {
-      let ops;
-      if (template) {
-        const normalized = await rpc("validateTemplate", { template });
-        const index = latest.templates.findIndex((t) => workflowRowId(t) === editing);
-        const templates = index >= 0 ? latest.templates.map((t, i) => i === index ? normalized : t) : [...latest.templates, normalized];
-        ops = [{ op: "set", path: ["templates"], value: templates }];
-      } else {
-        await rpc("validateRoles", builtinDraft());
-        ops = Object.keys(defaults).filter(
-          (k) => !["templates", "selectedTemplate", "agentInstances"].includes(k) && draft[k] !== latest[k]
-        ).map((k) => ({ op: "set", path: [k], value: draft[k] }));
-      }
-      const missing = unavailable(template);
-      if (await write(
-        ops,
+      const change2 = workflowChange(template ?? builtinSettings(draft));
+      if (await writeChange(
+        change2,
         snapshot.revision,
-        "已保存「" + (template?.name.trim() ?? "SiliconHQ 开发流程") + "」。" + (!catalogProviders ? "执行者状态将在启动前检查。" : missing.length ? "后端未就绪：" + missing.join("、") + "。" : "在聊天框输入 /sihq 即可选择。")
+        "已保存「" + (template?.name.trim() ?? "SiliconHQ 开发流程") + "」。在聊天框输入 /sihq 即可选择。"
       )) {
         clearTrial();
         setEdit(null);
@@ -4286,11 +4724,26 @@ function Settings({
     }
   }
   if (snapshot.status !== "ready") return h("p", null, "正在读取 DSH 角色设置…");
+  if (backendsOpen)
+    return h(BackendManager, {
+      rows: latest.customBackends,
+      entries: currentCatalog?.backendEntries ?? [],
+      providers: bases,
+      revision: snapshot.revision,
+      writable: snapshot.writable && !catalogRefreshing,
+      busy: saving,
+      writeChange,
+      notice,
+      notify: setNotice,
+      back: () => {
+        setBackendsOpen(false);
+        setNotice("");
+      }
+    });
   if (manage)
     return h(InstanceManager, {
       config: latest,
       entries: instanceEntries,
-      rpc,
       revision: snapshot.revision,
       writable: snapshot.writable && !catalogRefreshing,
       busy: saving,
@@ -4300,7 +4753,7 @@ function Settings({
       refreshProviders: () => setReload((n) => n + 1),
       instanceCheck,
       modelChoices,
-      write,
+      writeChange,
       notice,
       notify: setNotice,
       back: () => {
@@ -4318,6 +4771,15 @@ function Settings({
       Actions,
       { style: { justifyContent: "space-between" } },
       h("h3", { style: { margin: 0 } }, "SiliconHQ 工作流"),
+      !editing && button(
+        "管理后端",
+        () => {
+          setBackendsOpen(true);
+          setNotice("");
+        },
+        saving,
+        { variant: "outline", size: "sm" }
+      ),
       !editing && button(
         "管理 Agent 实例",
         () => {
@@ -4349,13 +4811,14 @@ function Settings({
       disabled: !snapshot.writable || saving || catalogRefreshing,
       open,
       create,
+      writeChange,
       write,
       notice,
       notify: setNotice,
       busy: saving
     }),
     editing && h(
-      import_react16.default.Fragment,
+      import_react17.default.Fragment,
       null,
       h("h4", null, "编辑工作流 · " + (template?.name ?? "SiliconHQ 开发流程")),
       h(
@@ -4521,7 +4984,7 @@ function apply(ctx) {
   const instanceCheck = (payload, signal) => call("instanceCheck", payload, signal);
   const previewStep = (payload) => call("previewStep", payload);
   const modelChoices = createModelChoices(ctx, call);
-  const catalog = (inspectInstanceRows = void 0) => call("workflows", { inspectInstanceRows });
+  const catalog = (inspectInstanceRows = void 0, inspectBackendRows = void 0) => call("workflows", { inspectInstanceRows, inspectBackendRows });
   const loadProviders = () => call("providers", {});
   function stageTrial(id, draft, instances) {
     const display = (backend, provider, model, effort) => {

@@ -124,10 +124,14 @@ export function productStart(entry, request, ctx) {
       },
     };
   }
+  return officialProvider(entry.apply, config, ctx.logger, subprocess).start(baseRequest);
+}
+
+export function officialProvider(apply, config, logger, subprocess) {
   let provider;
-  entry.apply(
+  apply(
     {
-      logger: ctx.logger,
+      logger,
       subprocess,
       subagents: {
         registerProvider(value) {
@@ -138,7 +142,7 @@ export function productStart(entry, request, ctx) {
     config,
   );
   if (typeof provider?.start !== 'function') throw new Error('宿主产品 provider 未注册 start 接口');
-  return provider.start(baseRequest);
+  return provider;
 }
 
 export function registerProductBridge(ctx) {

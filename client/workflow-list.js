@@ -30,7 +30,7 @@ export function CommandField({ command, notify }) {
   );
 }
 
-function WorkflowRepair({ row, raw, revision, templates, selected, rpc, write, disabled, open }) {
+function WorkflowRepair({ row, raw, revision, selected, writeChange, disabled, open }) {
   function clearMissingInputs(draft) {
     const seen = new Set();
     for (const step of draft.steps) {
@@ -44,24 +44,11 @@ function WorkflowRepair({ row, raw, revision, templates, selected, rpc, write, d
     return draft;
   }
   async function save(value, expected) {
-    const next = [...templates];
-    let newId;
-    if (value === undefined) next.splice(row.index, 1);
-    else {
-      const fixed = await rpc('validateTemplate', { template: value });
-      if (next.some((t, i) => i !== row.index && workflowRowId(t) === fixed.id))
-        throw new Error('流程 ID 已被占用，请另取一个 ID。');
-      next[row.index] = fixed;
-      newId = fixed.id;
-    }
-    const ops = [{ op: 'set', path: ['templates'], value: next }];
-    if (
-      selected === row.id &&
-      selected !== 'siliconhq' &&
-      !next.some((t) => workflowRowId(t) === selected)
-    )
-      ops.push({ op: 'set', path: ['selectedTemplate'], value: newId || 'siliconhq' });
-    return write(ops, expected, value === undefined ? '已删除损坏的工作流。' : '已保存修复。');
+    return writeChange(
+      { kind: 'workflow', op: 'repair', index: row.index, value },
+      expected,
+      value === undefined ? '已删除损坏的工作流。' : '已保存修复。',
+    );
   }
   return h(RowRepair, {
     title: row.name,
@@ -92,6 +79,7 @@ export function WorkflowList({
   disabled,
   open,
   create,
+  writeChange,
   write,
   notice,
   notify,
@@ -109,20 +97,14 @@ export function WorkflowList({
       (selected === t.id && !saved.some((o) => o.id === replacement && o.id !== t.id))
     )
       return;
-    const ops = [
-      {
-        op: 'set',
-        path: ['templates'],
-        value: rawTemplates.filter((_, index) => index !== t.index),
-      },
-    ];
-    if (t.id === selected)
-      ops.push({
-        op: 'set',
-        path: ['selectedTemplate'],
-        value: replacement,
-      });
-    if (await write(ops, panel.revision, '已删除「' + t.name + '」。')) setPanel(null);
+    if (
+      await writeChange(
+        { kind: 'workflow', op: 'delete', id: t.id, ...(t.id === selected && { replacement }) },
+        panel.revision,
+        '已删除「' + t.name + '」。',
+      )
+    )
+      setPanel(null);
   }
   return h(
     'div',
@@ -178,10 +160,8 @@ export function WorkflowList({
         row,
         raw: rawTemplates[row.index],
         revision,
-        templates: rawTemplates,
         selected,
-        rpc,
-        write,
+        writeChange,
         disabled,
         open,
       }),
@@ -207,8 +187,8 @@ export function WorkflowList({
           label: '设为默认',
           disabled,
           onClick: () =>
-            write(
-              [{ op: 'set', path: ['selectedTemplate'], value: t.id }],
+            writeChange(
+              { kind: 'workflow', op: 'default', id: t.id },
               revision,
               '默认流程已设为「' + t.name + '」。',
             ),

@@ -35,6 +35,9 @@ function Preflight({ report }) {
     'section',
     { 'aria-label': '启动前检查' },
     h('strong', null, report.ok ? '启动前检查通过' : '启动前检查未通过'),
+    report.warnings?.map((item, i) =>
+      h('p', { key: i }, '待实际委派确认 · ' + item.step + ' · ' + item.message),
+    ),
     report.diagnostics.length > 0 &&
       h(
         'ul',
@@ -49,8 +52,8 @@ function Preflight({ report }) {
 function RefreshableDialog({ initial, prepare, ...props }) {
   const [current, setCurrent] = React.useState(initial);
   const [task, setTask] = React.useState('');
-  async function refresh() {
-    setCurrent(await prepare(current.plan.token));
+  async function refresh(routes) {
+    setCurrent(await prepare(current.plan.token, routes));
   }
   return h(LaunchDialog, {
     key: current.plan.token,
@@ -115,6 +118,24 @@ function LaunchDialog({
     }
   }
 
+  const targets = flow.routeTargets ?? [];
+  async function recheck(changedTarget = undefined, selected = '') {
+    if (inFlight.current) return;
+    inFlight.current = true;
+    setRefreshing(true);
+    const routes = targets.flatMap((target) => {
+      const backend = target.id === changedTarget ? selected : target.selected;
+      return backend ? [{ target: target.id, backend }] : [];
+    });
+    try {
+      await refresh(routes);
+    } catch (failure) {
+      setError(failure.message);
+      if (failure.code === 'sihq/preview-unavailable') setUncertain(true);
+      setRefreshing(false);
+      inFlight.current = false;
+    }
+  }
   const footer = h(
     'div',
     { className: 'sihq-launch-footer' },
@@ -139,19 +160,7 @@ function LaunchDialog({
             {
               variant: 'ghost',
               disabled: submitting || refreshing,
-              onClick: async () => {
-                if (inFlight.current) return;
-                inFlight.current = true;
-                setRefreshing(true);
-                try {
-                  await refresh();
-                } catch (error) {
-                  setError(error.message);
-                  if (error.code === 'sihq/preview-unavailable') setUncertain(true);
-                  setRefreshing(false);
-                  inFlight.current = false;
-                }
-              },
+              onClick: () => recheck(),
             },
             '重新检查',
           ),
@@ -209,6 +218,32 @@ function LaunchDialog({
           h('summary', null, '查看调用指令'),
           h(CommandField, { command: plan.command, notify: setCopyNotice }),
           copyNotice && h('small', { role: 'status' }, copyNotice),
+        ),
+      continuation &&
+        targets.length > 0 &&
+        h(
+          'fieldset',
+          { disabled: submitting || refreshing || uncertain },
+          h('legend', null, '本轮执行者'),
+          targets.map((target) =>
+            h(
+              'label',
+              { key: target.id, className: 'sihq-launch-field' },
+              target.label,
+              h(
+                'select',
+                {
+                  value: target.selected,
+                  onChange: (e) => recheck(target.id, e.currentTarget.value),
+                },
+                h('option', { value: '' }, '沿用上轮 · ' + target.previous),
+                target.options.map((option) =>
+                  h('option', { key: option.key, value: option.key }, option.label),
+                ),
+              ),
+            ),
+          ),
+          h('small', null, '切换执行者后，请重新勾选要交给新执行者的资料。任务文字会保留。'),
         ),
       continuation &&
         flow.canInheritReports &&

@@ -8,11 +8,19 @@ import {
 import { supportsRoute } from '../route-compatibility.js';
 import { workflowDraft } from './drafts.js';
 import { InstanceManager } from './instance-manager.js';
+import { BackendManager } from './backend-manager.js';
 import { ModelFields, ProviderPicker } from './model-fields.js';
 import { Actions, DraftConflicts, Expandable, button, h } from './ui.js';
 import { TemplateEditor, ReviewPolicyField } from './workflow-editor.js';
 import { CommandField, WorkflowList } from './workflow-list.js';
-import { defaults, exampleCommand, instanceKey, newTemplate } from './workflow-model.js';
+import {
+  builtinSettings,
+  defaults,
+  exampleCommand,
+  instanceKey,
+  newTemplate,
+} from './workflow-model.js';
+import { commitSettings } from '../terminal/config-receipt.js';
 import React from 'react';
 
 export function Settings({
@@ -55,6 +63,7 @@ export function Settings({
   const [workflowCatalog, setWorkflowCatalog] = React.useState(null);
   const bases = catalogProviders ?? [];
   const [manage, setManage] = React.useState(false);
+  const [backendsOpen, setBackendsOpen] = React.useState(false);
   const instanceEntries = workflowCatalog?.instanceEntries ?? [];
   const validInstances = instanceEntries.flatMap((row) => (row.instance ? [row.instance] : []));
   const providers = [
@@ -79,7 +88,7 @@ export function Settings({
     let generation = 0;
     const load = () => {
       const request = ++generation;
-      return catalog(latest.agentInstances)
+      return catalog(latest.agentInstances, latest.customBackends)
         .then((data) => {
           if (request === generation) {
             setWorkflowCatalog({
@@ -87,6 +96,7 @@ export function Settings({
               templates: data.templates,
               diagnostics: data.diagnostics ?? [],
               instanceEntries: data.instanceEntries,
+              backendEntries: data.backendEntries,
             });
             setCatalogError('');
           }
@@ -102,7 +112,7 @@ export function Settings({
       window.removeEventListener('focus', load);
     };
   }, [catalog, reload, snapshot.revision]);
-  const needsProviders = !!editing || manage;
+  const needsProviders = !!editing || manage || backendsOpen;
   React.useEffect(() => {
     if (!needsProviders) return;
     let generation = 0;
@@ -171,19 +181,36 @@ export function Settings({
       value: { ...latest, templates: [...latest.templates, next] },
     });
   }
-  async function write(ops, revision, message) {
+  async function write(ops, revision, message, changes = undefined, targets = undefined) {
     if (committing || !snapshot.writable) return false;
     setSaving(true);
     try {
-      await scope.mutate(ops, revision);
-      setNotice(message);
+      let warnings;
+      if (changes)
+        ({ ops, warnings, targets } = await rpc('prepareChanges', { revision, changes }));
+      if (ops.length) {
+        const result = await commitSettings({
+          ops,
+          revision,
+          targets,
+          mutate: (ops, expected) => scope.mutate(ops, expected),
+          readSnapshot: () => rpc('configSnapshot'),
+        });
+        if (result.status === 'matched') message = '提交回执丢失，已读回确认当前配置符合请求。';
+      }
+      setNotice([message, ...(warnings ?? [])].join(' '));
       return true;
     } catch (error) {
-      setNotice('保存失败：' + error.message);
+      setNotice(
+        error.code?.startsWith('sihq/config-') ? error.message : '保存失败：' + error.message,
+      );
       return false;
     } finally {
       setSaving(false);
     }
+  }
+  function writeChange(change, revision, message) {
+    return write([], revision, message, [change]);
   }
   function unavailable(flow) {
     const routes = flow
@@ -200,24 +227,34 @@ export function Settings({
         : [label + '（' + backendKey(backend) + '）'];
     });
   }
-  function builtinDraft() {
-    const { templates, selectedTemplate, agentInstances, ...settings } = draft;
-    return settings;
+  function workflowChange(value) {
+    const exists = !template || latest.templates.some((t) => workflowRowId(t) === editing);
+    return { kind: 'workflow', op: exists ? 'update' : 'create', id: editing, value };
   }
   async function tryDraft() {
     if (stale || saving) return;
     setValidating(true);
     try {
-      const normalized = template && (await rpc('validateTemplate', { template }));
+      const change = workflowChange(template ?? builtinSettings(draft));
+      const { ops, warnings = [] } = await rpc('prepareChanges', {
+        revision: snapshot.revision,
+        changes: [change],
+      });
+      const templates = ops.find((op) => op.path[0] === 'templates')?.value ?? latest.templates;
+      const normalized = template && templates.find((row) => workflowRowId(row) === editing);
       const trial = normalized
         ? { template: normalized, maxRepairs: draft.maxRepairs, reviewPolicy: draft.reviewPolicy }
-        : builtinDraft();
-      if (!normalized) await rpc('validateRoles', trial);
+        : change.value;
       const missing = unavailable(normalized);
       if (catalogProviders && missing.length)
         throw new Error('后端未就绪：' + missing.join('、') + '。请启用或更换执行者后试用。');
       stageTrial(editing, trial, validInstances);
-      setNotice('草稿可试用。回到目标项目的聊天，输入 /sihq，选择带「草稿」标记的流程。');
+      setNotice(
+        [
+          '草稿可试用。回到目标项目的聊天，输入 /sihq，选择带「草稿」标记的流程。',
+          ...warnings,
+        ].join(' '),
+      );
     } catch (error) {
       setNotice(error.message);
     } finally {
@@ -228,38 +265,14 @@ export function Settings({
     if (!edit || stale || saving) return;
     setValidating(true);
     try {
-      let ops;
-      if (template) {
-        const normalized = await rpc('validateTemplate', { template });
-        const index = latest.templates.findIndex((t) => workflowRowId(t) === editing);
-        const templates =
-          index >= 0
-            ? latest.templates.map((t, i) => (i === index ? normalized : t))
-            : [...latest.templates, normalized];
-        ops = [{ op: 'set', path: ['templates'], value: templates }];
-      } else {
-        await rpc('validateRoles', builtinDraft());
-        ops = Object.keys(defaults)
-          .filter(
-            (k) =>
-              !['templates', 'selectedTemplate', 'agentInstances'].includes(k) &&
-              draft[k] !== latest[k],
-          )
-          .map((k) => ({ op: 'set', path: [k], value: draft[k] }));
-      }
-      const missing = unavailable(template);
+      const change = workflowChange(template ?? builtinSettings(draft));
       if (
-        await write(
-          ops,
+        await writeChange(
+          change,
           snapshot.revision,
           '已保存「' +
             (template?.name.trim() ?? 'SiliconHQ 开发流程') +
-            '」。' +
-            (!catalogProviders
-              ? '执行者状态将在启动前检查。'
-              : missing.length
-                ? '后端未就绪：' + missing.join('、') + '。'
-                : '在聊天框输入 /sihq 即可选择。'),
+            '」。在聊天框输入 /sihq 即可选择。',
         )
       ) {
         clearTrial();
@@ -274,11 +287,26 @@ export function Settings({
     }
   }
   if (snapshot.status !== 'ready') return h('p', null, '正在读取 DSH 角色设置…');
+  if (backendsOpen)
+    return h(BackendManager, {
+      rows: latest.customBackends,
+      entries: currentCatalog?.backendEntries ?? [],
+      providers: bases,
+      revision: snapshot.revision,
+      writable: snapshot.writable && !catalogRefreshing,
+      busy: saving,
+      writeChange,
+      notice,
+      notify: setNotice,
+      back: () => {
+        setBackendsOpen(false);
+        setNotice('');
+      },
+    });
   if (manage)
     return h(InstanceManager, {
       config: latest,
       entries: instanceEntries,
-      rpc,
       revision: snapshot.revision,
       writable: snapshot.writable && !catalogRefreshing,
       busy: saving,
@@ -288,7 +316,7 @@ export function Settings({
       refreshProviders: () => setReload((n) => n + 1),
       instanceCheck,
       modelChoices,
-      write,
+      writeChange,
       notice,
       notify: setNotice,
       back: () => {
@@ -306,6 +334,16 @@ export function Settings({
       Actions,
       { style: { justifyContent: 'space-between' } },
       h('h3', { style: { margin: 0 } }, 'SiliconHQ 工作流'),
+      !editing &&
+        button(
+          '管理后端',
+          () => {
+            setBackendsOpen(true);
+            setNotice('');
+          },
+          saving,
+          { variant: 'outline', size: 'sm' },
+        ),
       !editing &&
         button(
           '管理 Agent 实例',
@@ -341,6 +379,7 @@ export function Settings({
         disabled: !snapshot.writable || saving || catalogRefreshing,
         open,
         create,
+        writeChange,
         write,
         notice,
         notify: setNotice,

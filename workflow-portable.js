@@ -15,7 +15,7 @@ import {
 } from './workflow-templates.js';
 import { roles } from './dist/workflow/rules.js';
 import { setting } from './profile-config.js';
-import { supportsRoute } from './route-compatibility.js';
+import { routeProblem, supportsRoute } from './route-compatibility.js';
 import { isAgentStep, verificationSteps } from './dist/workflow/rules.js';
 
 const roleNames = [...roles, 'feedback'];
@@ -250,7 +250,7 @@ function automaticInstance(rows, candidate) {
 }
 
 // The caller submits these operations together using the config-form revision read for the preview.
-export function prepareImport(
+export function planImport(
   config,
   value,
   choices,
@@ -276,9 +276,15 @@ export function prepareImport(
     const { provider, model, reasoningEffort, agentPreset, ...rest } = r;
     return clear.has(r.backend) ? rest : r;
   };
-  for (const { source, targets, clearTargets } of availableTargets(requirements, providers))
-    if (!(clear.has(source) ? clearTargets : targets).includes(mapping.get(source)))
-      throw new Error('请选择可用且与步骤权限兼容的目标后端：' + source);
+  for (const [source, reqs] of requirements) {
+    const target = providers.find((p) => p.name === mapping.get(source));
+    for (const { effective, read, named } of reqs) {
+      const reason = routeProblem(target, clear.has(source) ? {} : effective, read, { named });
+      if (reason)
+        throw new Error('请选择可用且与步骤权限兼容的目标后端：' + source + ' · ' + reason);
+    }
+  }
+  const mutations = [];
   const next = [...existing],
     stored = [...instanceRows(config)],
     rewritten = new Map(mapping),
@@ -305,13 +311,12 @@ export function prepareImport(
       };
       next.push(target);
       stored.push(target);
+      mutations.push({ kind: 'agent', op: 'create', id: target.id, value: target });
       created.push(target.name);
     }
     rewritten.set(instancePrefix + instance.id, instancePrefix + target.id);
   }
-  const ops = [];
-  const set = (key, value) => ops.push({ op: 'set', path: [key], value });
-  if (created.length) set('agentInstances', stored);
+  const builtin = {};
   const changes = [];
   function label(route, all) {
     const item = all.find((i) => instancePrefix + i.id === route.backend);
@@ -340,7 +345,7 @@ export function prepareImport(
       name,
       steps,
     });
-    set('templates', [...templates, template]);
+    mutations.push({ kind: 'workflow', op: 'create', id: template.id, value: template });
   } else {
     name = 'SiliconHQ 开发流程';
     const policy = workflow.reviewPolicy ?? 'strict';
@@ -348,7 +353,7 @@ export function prepareImport(
     if (policy !== beforePolicy) {
       const label = (p) => (p === 'blocking' ? '按阻塞级别验收' : '严格验收');
       changes.push({ role: 'reviewPolicy', before: label(beforePolicy), after: label(policy) });
-      set('reviewPolicy', policy);
+      builtin.reviewPolicy = policy;
     }
     for (const role of roleNames) {
       const route = withoutOverrides(workflow.roles[role]);
@@ -360,9 +365,48 @@ export function prepareImport(
         after: label(after, next),
       });
       for (const [field, suffix] of Object.entries(routeKeys))
-        set(role + suffix, field === 'backend' ? rewritten.get(route.backend) : route[field] || '');
+        builtin[role + suffix] =
+          field === 'backend' ? rewritten.get(route.backend) : route[field] || '';
     }
   }
-  if (syncBudget === true) set('maxRepairs', profileRepairLimit);
-  return { ops, name, created, reused, changes };
+  if (syncBudget === true) builtin.maxRepairs = profileRepairLimit;
+  if (Object.keys(builtin).length)
+    mutations.push({ kind: 'workflow', op: 'update', id: 'siliconhq', value: builtin });
+  return { mutations, name, created, reused, changes };
+}
+
+// Keep the existing synchronous portable planner API for callers inspecting an import offline.
+// The live endpoint validates the same planned changes against DSH before returning writable ops.
+export function prepareImport(
+  config,
+  value,
+  choices,
+  providers,
+  syncBudget = false,
+  clearOverrides = [],
+  instanceChoices = [],
+) {
+  const { mutations, ...preview } = planImport(
+    config,
+    value,
+    choices,
+    providers,
+    syncBudget,
+    clearOverrides,
+    instanceChoices,
+  );
+  const fields = new Map();
+  for (const change of mutations) {
+    if (change.op === 'create') {
+      const agent = change.kind === 'agent';
+      const key = agent ? 'agentInstances' : 'templates';
+      if (!fields.has(key))
+        fields.set(key, [...(agent ? instanceRows(config) : workflowTemplates(config))]);
+      fields.get(key).push(change.value);
+    } else {
+      for (const [key, value] of Object.entries(change.value)) fields.set(key, value);
+    }
+  }
+  const ops = [...fields].map(([key, value]) => ({ op: 'set', path: [key], value }));
+  return { ...preview, ops };
 }

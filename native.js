@@ -1,3 +1,5 @@
+import { writeReceipt } from './session-receipt.js';
+import { backendRevisions, pinBackend } from './backend-revisions.js';
 import { withActivation } from './cancellation.js';
 import { isDeepStrictEqual } from 'node:util';
 import { assertWorkflowCommand, recoveryView } from './workflow-control.js';
@@ -32,25 +34,26 @@ const message = (error) => (error instanceof Error ? error.message : String(erro
 import { setting } from './profile-config.js';
 export { setting } from './profile-config.js';
 
+export function builtinRoute(config, role) {
+  const backend = setting(config, role, 'spawn').trim();
+  if (!backend) throw new Error(role + ' 缺少子 Agent provider 名称');
+  const provider = setting(config, role + 'Llm', '').trim();
+  const model = setting(config, role + 'Model', '').trim();
+  const reasoningEffort = setting(config, role + 'ReasoningEffort', '').trim();
+  return {
+    backend,
+    ...(provider && { provider }),
+    ...(model && { model }),
+    ...(reasoningEffort && { reasoningEffort }),
+  };
+}
+
 export function routing(config, session) {
   const routes = {};
+  const revisions = backendRevisions(config);
   const instances = instancesOf(config);
-  for (const role of [...roles, 'feedback']) {
-    const backend = setting(config, role, 'spawn').trim();
-    if (!backend) throw new Error(role + ' 缺少子 Agent provider 名称');
-    const provider = setting(config, role + 'Llm', '').trim();
-    const model = setting(config, role + 'Model', '').trim();
-    const reasoningEffort = setting(config, role + 'ReasoningEffort', '').trim();
-    routes[role] = resolveRoute(
-      {
-        backend,
-        ...(provider && { provider }),
-        ...(model && { model }),
-        ...(reasoningEffort && { reasoningEffort }),
-      },
-      instances,
-    );
-  }
+  for (const role of [...roles, 'feedback'])
+    routes[role] = pinBackend(resolveRoute(builtinRoute(config, role), instances), revisions);
   const policy = setting(config, 'reviewPolicy', 'strict');
   if (!['strict', 'blocking'].includes(policy)) throw new Error('未知审查策略');
   return { session, roles: routes, ...(policy === 'blocking' && { reviewPolicy: policy }) };
@@ -99,6 +102,8 @@ function previousReport(store, run, repairSource) {
   if (!text && existsSync(file)) text = readFileSync(file, 'utf8');
   if (!text) {
     if (repairSource) throw new Error('缺少本轮被退回的开发报告，请检查阶段记录');
+    if (!run.purpose && run.sourceRunId && run.sourceRunId !== run.id)
+      throw new Error('缺少要交给本轮 Agent 的上轮报告，请检查阶段记录');
     return;
   }
   const label = repairSource ? '本轮被退回的开发报告' : '上次阶段报告（仅作历史资料）';
@@ -144,6 +149,7 @@ async function activate({
     ctx,
     service,
     receiptFile: file,
+    backendRevision: route.backendRevision ?? null,
     onWaiting,
     request: { cwd, parent, label, signal: active, delivery: 'caller' },
     prepare: async (request) => {
@@ -272,7 +278,8 @@ export function resolveStartPlan(
   const template = selectedWorkflowTemplate(setting(config, 'templates', [diffReview]), selected);
   if (!template) throw new Error('找不到所选工作流 ' + selected);
   const instances = instancesOf(config);
-  const steps = template.steps.map((step) => resolveRoute(step, instances));
+  const revisions = backendRevisions(config);
+  const steps = template.steps.map((step) => pinBackend(resolveRoute(step, instances), revisions));
   return { session, template: { ...template, steps } };
 }
 
@@ -293,7 +300,11 @@ export function submitWorkflow(ctx, config, parent, request, flags, controllers,
   if (old) assertWorkflowCommand(old, request);
   if (request.action === 'return') checkGateReturn(old, old.pendingApproval, request);
   if (flags.speed) throw new Error('原生工作流的速度和推理设置由 DSH 或外部 provider 管理。');
-  let frozen = old?.dsh ?? flags.startPlan ?? resolveStartPlan(config, parent.id, request.template);
+  let frozen =
+    (request.action === 'continue' && flags.continuationPlan) ||
+    old?.dsh ||
+    flags.startPlan ||
+    resolveStartPlan(config, parent.id, request.template);
   if (request.action === 'start' || request.action === 'continue') {
     const { handoff: previousHandoff, ...routes } = frozen;
     let handoff = request.handoff;
@@ -423,13 +434,13 @@ export function submitWorkflow(ctx, config, parent, request, flags, controllers,
   flags.onStarted?.(receipt, ready.promise);
   function recordReceipt() {
     try {
-      return parent.session?.append?.('sihq/launch', {
+      return writeReceipt(parent.session, {
         jobId,
         sessionId: parent.id,
         ...(flags.requestId && { requestId: flags.requestId, previewToken: flags.previewToken }),
         ...(receipt.flowId && { flowId: receipt.flowId }),
         ...(receipt.error && { error: receipt.error }),
-      })?.seq;
+      });
     } catch (error) {
       ctx.logger?.warn?.('无法保存 SiliconHQ 启动回执：' + message(error));
     }

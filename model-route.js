@@ -58,6 +58,21 @@ function matches(choices, value) {
 
 export class InvalidModelRoute extends Error {}
 
+export function checkHostProvider(ctx, route, backend) {
+  const llm = route.provider && usesHostModels(route.backend, backend) && ctx?.get('llm');
+  if (llm?.listProviders && !llm.listProviders().some((p) => p.id === route.provider))
+    throw new InvalidModelRoute('DSH 未注册模型供应商 ' + route.provider);
+}
+
+export async function checkModel(ctx, route, includeCatalog = false, parent = undefined) {
+  try {
+    return await inspectModel(ctx, route, includeCatalog, parent);
+  } catch (error) {
+    if (error instanceof InvalidModelRoute) throw error;
+    return { state: 'unconfirmed', detail: '模型目录暂时无法核对：' + error.message };
+  }
+}
+
 /** @param {any} ctx @param {any} instance @param {boolean} [includeCatalog] @param {any} [parent] */
 export async function inspectModel(ctx, instance, includeCatalog = false, parent = undefined) {
   const { backend, product, reasoningEffort } = instance;
@@ -81,6 +96,8 @@ export async function inspectModel(ctx, instance, includeCatalog = false, parent
     provider ||= defaults?.provider;
     model ||= defaults?.model;
   }
+  if (!product && backend !== readonlyCodex)
+    checkHostProvider(ctx, { backend, provider }, registered);
   if (reasoningEffort && !model)
     return {
       state: 'inherited',
@@ -114,7 +131,8 @@ export async function inspectModel(ctx, instance, includeCatalog = false, parent
       };
     if (!model) return { state: 'inherited', detail: '供应商已注册，模型由会话决定。' };
     const llm = ctx.get('llm');
-    if (llm?.resolveCallConfig) {
+    if (!llm) return { state: 'unconfirmed', detail: '当前 profile 未启用 DSH 模型服务。' };
+    if (llm.resolveCallConfig) {
       const parentRoute = parent?.session?.requestHeader?.()?.config ?? parent?.options;
       const effort =
         reasoningEffort ??

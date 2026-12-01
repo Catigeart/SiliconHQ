@@ -6,7 +6,9 @@ import { dirname, join } from 'node:path';
 import { finished } from 'node:stream/promises';
 import { promisify } from 'node:util';
 
-export const readonlyCodex = 'sihq-codex-readonly';
+import { markBackendProvider } from './backend-definitions.js';
+import { readonlyBackend as readonlyCodex } from './route-compatibility.js';
+export { readonlyCodex };
 
 async function codexCommand(ctx, signal) {
   let command;
@@ -115,7 +117,7 @@ export async function codexModelCatalog(ctx, productProfile) {
 // The official "codex" backend has no per-activation sandbox. This provider
 // pins read-only for planning/review and delegates process ownership to DSH.
 export function registerReadonlyCodex(ctx) {
-  ctx.subagents.registerProvider({
+  const provider = {
     name: readonlyCodex,
     inheritsParentContext: false,
     capabilities: {
@@ -203,5 +205,18 @@ export function registerReadonlyCodex(ctx) {
         },
       };
     },
+  };
+  markBackendProvider(provider);
+  let active = true;
+  const mount = () => {
+    if (active && !ctx.subagents.getProvider?.(readonlyCodex))
+      ctx.subagents.registerProvider(provider);
+  };
+  mount();
+  ctx.on?.('dispose', () => {
+    active = false;
+  });
+  ctx.on?.('subagent/provider-removed', (name) => {
+    if (name === readonlyCodex) queueMicrotask(mount);
   });
 }

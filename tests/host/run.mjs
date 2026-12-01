@@ -16,6 +16,7 @@ import { parseArgs } from 'node:util';
 import { chromium } from 'playwright-core';
 import { overlay, profilePatch } from './profile.mjs';
 import { verify } from './browser.mjs';
+import { verifyTerminal } from './terminal.mjs';
 
 const opts = parseArgs({
   options: {
@@ -29,6 +30,7 @@ const opts = parseArgs({
     'shell-probe': { type: 'boolean' },
     'expect-shell-error': { type: 'string' },
     source: { type: 'boolean' },
+    terminal: { type: 'boolean' },
     'product-package': { type: 'string' },
   },
 }).values;
@@ -99,7 +101,9 @@ Object.assign(env, {
   ...(useDesktop && { ELECTRON_RUN_AS_NODE: '1' }),
 });
 
-const profile = join(dshHome, 'profiles/test');
+const desktopBridge = opts.terminal && useDesktop;
+const profileName = desktopBridge ? 'desktop' : 'test';
+const profile = join(dshHome, 'profiles', profileName);
 mkdirSync(profile, { recursive: true });
 writeFileSync(join(profile, 'cordis.yml'), '[]\n');
 writeFileSync(
@@ -150,12 +154,12 @@ const release = {
   }),
 };
 writeFileSync(join(run, 'release.json'), JSON.stringify(release, null, 2));
-function start(args, name) {
-  const child = spawn(executable, [...prefix, ...args], {
+function start(args, name, ipc = false) {
+  const child = spawn(executable, ipc ? args : [...prefix, ...args], {
     env,
     cwd: run,
     windowsHide: true,
-    stdio: ['ignore', 'pipe', 'pipe'],
+    stdio: ipc ? ['ignore', 'pipe', 'pipe', 'ipc'] : ['ignore', 'pipe', 'pipe'],
   });
   const logPath = join(run, name + '.log');
   for (const stream of [child.stdout, child.stderr]) {
@@ -165,14 +169,18 @@ function start(args, name) {
   return child;
 }
 
-const installer = start(['plugin', '--profile', 'test', 'add', 'file:' + source], 'install');
+const installer = start(['plugin', '--profile', profileName, 'add', 'file:' + source], 'install');
 if ((await once(installer, 'close'))[0] !== 0)
   throw Error('DSH plugin installation failed; see install.log');
+if (desktopBridge) {
+  const peer = start(['plugin', '--profile', 'sihq', 'add', 'file:' + source], 'terminal-install');
+  if ((await once(peer, 'close'))[0] !== 0) throw Error('Terminal profile installation failed');
+}
 const patch = profilePatch(!opts.baseline);
 if (opts['product-package']) {
   const archive = realpathSync(resolve(opts['product-package'])).replaceAll('\\', '/');
   const product = start(
-    ['plugin', '--profile', 'test', 'add', 'file:' + archive],
+    ['plugin', '--profile', profileName, 'add', 'file:' + archive],
     'product-install',
   );
   if ((await once(product, 'close'))[0] !== 0) throw Error('See product-install.log');
@@ -233,6 +241,7 @@ if (opts['product-package']) {
     writeFileSync(join(path, 'exec'), 'console.log(process.cwd());');
   env.SIHQ_TEST_PRODUCT = 'checkout-test:' + name;
 }
+if (desktopBridge) patch.push(...overlay(join(here, 'fixture.mjs').replaceAll('\\', '/')));
 writeFileSync(join(profile, 'cordis.patch.yml'), JSON.stringify(patch));
 const overlayPath = join(run, 'fixture.yml');
 writeFileSync(
@@ -244,38 +253,62 @@ listener.listen(0, '127.0.0.1');
 await once(listener, 'listening');
 const port = listener.address().port;
 await new Promise((resolve) => listener.close(resolve));
-const host = start(
-  [
-    '--profile',
-    'test',
-    '--patch',
-    overlayPath,
-    '--no-open',
-    '--host',
-    '127.0.0.1',
-    '--port',
-    String(port),
-  ],
-  'host',
-);
-let browser;
-try {
-  const url = await new Promise((resolve, reject) => {
+const startHost = () =>
+  desktopBridge
+    ? start(
+        [
+          '--expose-internals',
+          join(modules, 'dsh-desktop-host/lib/index.js'),
+          resolve(modules, '../..'),
+          profile,
+          join(desktop, 'resources/runtime/primary-runtime'),
+        ],
+        'host',
+        true,
+      )
+    : start(
+        [
+          '--profile',
+          profileName,
+          '--patch',
+          overlayPath,
+          '--no-open',
+          '--host',
+          '127.0.0.1',
+          '--port',
+          String(port),
+        ],
+        'host',
+      );
+const ready = (host) =>
+  new Promise((resolve, reject) => {
     const timeout = setTimeout(
       () => reject(Error('DSH did not print a local owner URL; see host.log')),
       60000,
     );
     let output = '';
     const cleanup = () => clearTimeout(timeout);
-    for (const stream of [host.stdout, host.stderr])
-      stream.on('data', (chunk) => {
-        output = (output + chunk).slice(-3000);
-        const found = output.match(/http:\/\/127\.0\.0\.1:\d+\/\?token=[\w-]+/);
-        if (found) {
+    if (desktopBridge)
+      host.on('message', (message) => {
+        if (message.type === 'ready') {
           cleanup();
-          resolve(found[0]);
+          resolve(message.url);
+        }
+        if (message.type === 'fatal') {
+          cleanup();
+          reject(Error(message.message));
         }
       });
+    if (!desktopBridge)
+      for (const stream of [host.stdout, host.stderr])
+        stream.on('data', (chunk) => {
+          output = (output + chunk).slice(-3000);
+          const found = output.match(/http:\/\/127\.0\.0\.1:\d+\/\?token=[\w-]+/);
+          if (found) {
+            cleanup();
+            resolve(found[0]);
+          }
+        });
     host.once('error', (e) => {
       cleanup();
       reject(e);
@@ -285,6 +318,22 @@ try {
       reject(Error('DSH exited with ' + code + '; see host.log'));
     });
   });
+let host = startHost();
+async function stopHost() {
+  if (host.exitCode !== null || host.signalCode !== null) return;
+  const ended = once(host, 'close');
+  if (desktopBridge && host.connected) host.send({ type: 'shutdown' });
+  else host.kill();
+  await ended;
+}
+const restartHost = async () => {
+  await stopHost();
+  host = startHost();
+  return ready(host);
+};
+let browser;
+try {
+  const url = await ready(host);
   const executablePath =
     opts.browser ?? (process.platform === 'win32' ? undefined : chromium.executablePath());
   browser = await chromium.launch({
@@ -293,7 +342,20 @@ try {
     env: { ...process.env, TEMP: temp, TMP: temp, TMPDIR: temp },
   });
   const context = await browser.newContext({ viewport: { width: 1440, height: 1200 } });
-  await verify({
+  await (opts.terminal ? verifyTerminal : verify)({
+    desktopBridge,
+    restartHost,
+    stopHost,
+    cli: (args, input) =>
+      execFileSync(executable, [...prefix, 'sihq', ...args], {
+        env,
+        cwd: join(run, 'project'),
+        input,
+        stdio: ['pipe', 'pipe', 'pipe'],
+        encoding: 'utf8',
+        timeout: 60000,
+        windowsHide: true,
+      }),
     context,
     url,
     run,
@@ -315,10 +377,6 @@ try {
   try {
     await browser?.close();
   } finally {
-    if (host.exitCode === null && host.signalCode === null) {
-      const ended = once(host, 'close');
-      host.kill();
-      await ended;
-    }
+    await stopHost();
   }
 }

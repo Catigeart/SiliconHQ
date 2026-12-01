@@ -316,40 +316,51 @@ test('legacy reconnect notices do not close the iterator before completion', asy
   await consumeEvents(stream(), undefined, false, () => {});
   assert.equal(reached, true);
 });
-test('recovery deadline cancels an in-flight retry, not only the next backoff', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'sihq-deadline-'));
-  let tries = 0,
-    cancelled = false;
-  try {
-    await assert.rejects(
-      executeOperation({
-        journal: new Journal(root),
-        id: 'hang',
-        identity: {},
-        signal: new AbortController().signal,
-        policy: { windowMs: 80, maxDelayMs: 1, idleMs: 10000 },
-        async invoke(signal) {
-          if (++tries === 1) throw Object.assign(new Error('unavailable'), { status: 503 });
-          await new Promise((resolve, reject) =>
-            signal.addEventListener(
-              'abort',
-              () => {
-                cancelled = true;
-                reject(signal.reason);
-              },
-              { once: true },
-            ),
-          );
-        },
-      }),
-      /截止|窗口耗尽/,
-    );
-    assert.equal(tries, 2);
-    assert.equal(cancelled, true);
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
-});
+test(
+  'recovery deadline cancels an in-flight retry, not only the next backoff',
+  { timeout: 10000 },
+  async (t) => {
+    let now = Date.now();
+    t.mock.method(Date, 'now', () => now);
+    const root = mkdtempSync(join(tmpdir(), 'sihq-deadline-'));
+    let tries = 0,
+      cancelled = false;
+    try {
+      await assert.rejects(
+        executeOperation({
+          journal: new Journal(root),
+          id: 'hang',
+          identity: {},
+          signal: new AbortController().signal,
+          policy: { windowMs: 80, maxDelayMs: 1, idleMs: 10000 },
+          delay: async (ms) => {
+            now += ms;
+          },
+          async invoke(signal) {
+            if (++tries === 1) throw Object.assign(new Error('unavailable'), { status: 503 });
+            // Cross the deadline only after the retry starts, even on a loaded CI worker.
+            now += 80;
+            await new Promise((resolve, reject) =>
+              signal.addEventListener(
+                'abort',
+                () => {
+                  cancelled = true;
+                  reject(signal.reason);
+                },
+                { once: true },
+              ),
+            );
+          },
+        }),
+        /截止|窗口耗尽/,
+      );
+      assert.equal(tries, 2);
+      assert.equal(cancelled, true);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  },
+);
 test('transactional checkpoints survive a killed writer and ignore stale JSON exports', () => {
   const root = mkdtempSync(join(tmpdir(), 'sihq-checkpoint-'));
   try {

@@ -63,6 +63,7 @@ export type DshRoute = {
   reasoningEffort?: string;
   agentPreset?: string;
   baseBackend?: string;
+  backendRevision?: string | null;
   instanceName?: string;
   instanceId?: string;
 };

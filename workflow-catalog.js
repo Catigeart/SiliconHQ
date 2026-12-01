@@ -1,3 +1,5 @@
+import { backendRevisions } from './backend-revisions.js';
+import { inspectBackends, backendKeyFor } from './backend-definitions.js';
 import z from '@deepseek-ai/schemastery';
 import {
   agentName,
@@ -64,6 +66,7 @@ for (const [key, value] of Object.entries(defaultRoleFields)) {
 }
 export const Config = z.object({
   ...fields,
+  customBackends: z.array(z.any()).default([]).volatile(),
   agentInstances: z
     .array(z.union([instanceConfig, z.any()]))
     .default([])
@@ -153,6 +156,9 @@ export function catalogTemplates(config, entries = templateEntries(config)) {
 
 export function availableProviders(service, config, knownNames, products = new Map()) {
   const configured = [
+    ...inspectBackends(setting(config, 'customBackends', []))
+      .filter((row) => row.id)
+      .map((row) => backendKeyFor(row.id)),
     ...instancesOf(config).map((instance) => instance.backend),
     ...[...roles, 'feedback'].map((role) => setting(config, role, 'spawn')),
     ...setting(config, 'templates', [diffReview]).flatMap((template) =>
@@ -165,9 +171,7 @@ export function availableProviders(service, config, knownNames, products = new M
 }
 
 export function resolveTemplate(templates, selector) {
-  const byId = templates.find((t) => t.id === selector);
-  if (byId) return byId.id;
-  const matches = templates.filter((t) => t.name === selector);
+  const matches = templates.filter((t) => t.id === selector || t.name === selector);
   if (matches.length === 1) return matches[0].id;
   if (
     !matches.length &&
@@ -175,7 +179,12 @@ export function resolveTemplate(templates, selector) {
     templates.some((t) => t.id === 'siliconhq')
   )
     return 'siliconhq';
-  if (matches.length > 1) throw new Error('存在同名工作流，请从 /sihq 菜单选择或使用模板 ID。');
+  if (matches.length > 1)
+    throw new Error(
+      '存在同名或 ID 与名称冲突的工作流：' +
+        matches.map((t) => t.name + ' (' + t.id + ')').join('、') +
+        '。请从 /sihq 菜单选择，或使用 /sihq workflow --template <ID> "任务"。',
+    );
   throw new Error('找不到工作流「' + selector + '」。输入 /sihq 查看可选流程。');
 }
 
@@ -187,6 +196,7 @@ export function launchConfig(config, selected, draft) {
   const snapshot = {
     maxRepairs,
     agentInstances: instancesOf(config),
+    backendRevisions: backendRevisions(config),
     selectedTemplate: selected,
     templates: /** @type {import('./dist/workflow/templates.js').WorkflowTemplate[]} */ ([]),
   };

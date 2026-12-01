@@ -422,7 +422,8 @@ export async function runTemplate({
     undefined
   ),
 }) {
-  const plan = request.action === 'start' ? frozen : flows.readCurrent(request.id).dsh;
+  const newRound = request.action === 'start' || request.action === 'continue';
+  const plan = newRound ? frozen : flows.readCurrent(request.id).dsh;
   const shared = plan.template.steps.every((node) =>
     ['read', 'plan', 'review', 'approval'].includes(node.kind),
   );
@@ -458,7 +459,7 @@ export async function runTemplate({
     )
       return flow;
     assertWorkflowCommand(flow, request);
-    const steps = flow.dsh.template.steps;
+    const steps = newRound ? plan.template.steps : flow.dsh.template.steps;
     const fresh = () => ({ version: 1, cursor: 0, counts: {} });
     // Early templates can have a terminal report without a cursor. Continuation archives that
     // record and starts at zero. Recovery of an active round always requires a valid snapshot.

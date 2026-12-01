@@ -11,6 +11,6 @@
     "types": ["node"],
     "skipLibCheck": true
   },
-  "include": ["*.js"],
+  "include": ["*.js", "terminal/**/*.js"],
   "exclude": ["client.js", "dist", "node_modules"]
 }

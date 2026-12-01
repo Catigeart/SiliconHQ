@@ -74,9 +74,18 @@ function fixture(t) {
   const jobs = [];
   const logs = [];
   const control = { pass: false, breakDeveloper: false, hold: false };
+  let readonly;
+  registerReadonlyCodex({
+    subagents: {
+      registerProvider(p) {
+        readonly = p;
+      },
+    },
+  });
   const service = {
     getProvider(name) {
-      return ['spawn', 'claude-code', 'sihq-codex-readonly'].includes(name)
+      if (name === 'sihq-codex-readonly') return readonly;
+      return ['spawn', 'claude-code'].includes(name)
         ? {
             capabilities: {
               agentPreset: name === 'spawn',
@@ -689,6 +698,12 @@ test('built-in roles receive explicit round attachments and a fresh selection on
   for (const request of f.activations.slice(offset))
     assert.doesNotMatch(request.prompt[0].text, /SELECTED_CONTEXT_ROUND_1/);
   const start = f.activations.length;
+  // Historical DSH activations may have a saved report but no surviving provider thread.
+  for (const { runId } of updated.steps) {
+    const run = f.runs.read(runId);
+    delete run.threadId;
+    f.runs.save(run);
+  }
   f.submit({ action: 'continue', id: flow.id, prompt: 'third', inheritReports: true });
   assert.equal((await f.jobs.at(-1).done).status, 'completed', f.logs.join('\n'));
   assert.ok(f.flows.read(flow.id).previousRoleRunIds.planner);

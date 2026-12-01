@@ -9,8 +9,9 @@ import { selectHandoff } from './workflow-handoff.js';
 import { resolveReassignment } from './workflow-reassignment.js';
 import { checkedRoute } from './agent-routing.js';
 import { observeProviderNames } from './provider-discovery.js';
+import { registerCustomBackends } from './custom-backends.js';
 import { preflightWorkflow, assertPreflight } from './workflow-preflight.js';
-import { scopedFlowForAgent, ensureAgentWorkspace } from './dsh-workspace.js';
+import { scopedFlowForAgent, ensureAgentWorkspace, resolveSessionAgent } from './dsh-workspace.js';
 import { WorkflowStore } from './dist/storage/workflows.js';
 import { sameProjectDirectory } from './dist/storage/project-path.js';
 import { routeLabel, productEntries, registerProductBridge } from './agent-instances.js';
@@ -39,7 +40,7 @@ async function submitInSession(ctx, config, agent, request, flags, controllers) 
     flags = { ...flags, startPlan: plan };
   } else if (request.action === 'continue') {
     const saved = scopedFlowForAgent(agent, request.id, new WorkflowStore(), flags.cwd);
-    plan = saved.dsh;
+    plan = flags.continuationPlan ?? saved.dsh;
   }
   if (plan) {
     const report = await preflightWorkflow(ctx, plan, flags.cwd, {
@@ -176,6 +177,7 @@ async function execute(
               },
           {
             cwd: trial.cwd,
+            continuationPlan: trial.continuationPlan,
             requestId: trial.requestId,
             previewToken: args[1],
             onStarted(receipt, ready) {
@@ -353,7 +355,9 @@ export function apply(ctx, config = {}) {
             result = {
               ok: false,
               error: {
-                code: error.code === 'sihq/preview-unavailable' ? error.code : 'sihq/invalid',
+                code: ['sihq/preview-unavailable', 'settings/conflict'].includes(error.code)
+                  ? error.code
+                  : 'sihq/invalid',
                 message: error.message,
                 details: {},
               },
@@ -363,9 +367,23 @@ export function apply(ctx, config = {}) {
         },
       });
     }
-    registerCatalog(ctx, config, endpoint, knownProviderNames, controllers);
-    registerRunQueries(ctx, config, endpoint);
-    registerLaunchPreviews(ctx, config, endpoint, trials);
+    function sessionEndpoint(method, handle) {
+      endpoint(method, async (payload, signal) => {
+        signal?.throwIfAborted();
+        if (payload?.sessionId) await resolveSessionAgent(ctx, payload.sessionId);
+        return handle(payload, signal);
+      });
+    }
+    const providers = registerCatalog(
+      ctx,
+      config,
+      endpoint,
+      knownProviderNames,
+      controllers,
+      sessionEndpoint,
+    );
+    registerRunQueries(ctx, config, endpoint, sessionEndpoint);
+    registerLaunchPreviews(ctx, config, sessionEndpoint, trials, providers);
   });
   ctx.on?.('dispose', () => {
     trials.clear();
@@ -376,6 +394,7 @@ export function apply(ctx, config = {}) {
   );
   ctx.inject?.(['tools', 'agentPresets'], installReadonlyGuard);
   ctx.inject?.(['subagents', 'subprocess'], registerReadonlyCodex);
+  ctx.inject?.(['subagents', 'subprocess'], (child) => registerCustomBackends(child, config));
   ctx.inject?.(['subagents', 'subprocess', 'loader'], registerProductBridge);
   ctx.commands.register({
     definitionId: name,

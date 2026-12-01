@@ -225,14 +225,16 @@ async function driveWorkflow(
         !sameProjectDirectory(previous.cwd, flow.cwd)
       )
         throw new Error('上一轮角色记录与流程不匹配');
-      if (!previous.threadId) throw new Error('上一轮角色缺少会话 ID，无法继续上下文');
-      Object.assign(run, {
-        threadId: previous.threadId,
-        speed: previous.speed ?? 'inherit',
-        model: previous.model,
-        reasoningEffort: previous.reasoningEffort,
-        sourceRunId: previous.id,
-      });
+      run.sourceRunId = previous.id;
+      if (!flow.dsh) {
+        if (!previous.threadId) throw new Error('上一轮角色缺少会话 ID，无法继续上下文');
+        Object.assign(run, {
+          threadId: previous.threadId,
+          speed: previous.speed ?? 'inherit',
+          model: previous.model,
+          reasoningEffort: previous.reasoningEffort,
+        });
+      }
       prompt = `这是同一工作方向的第 ${flow.round} 轮新需求，不是恢复上一轮任务。历史仅作背景，以本轮需求与新计划快照为准。重新检查当前代码，不能沿用旧验收结论。输出本角色本轮要求的完整报告。\n${prompt}`;
     }
     if (flow.speedOverride) run.speed = flow.speedOverride;
@@ -468,7 +470,7 @@ export async function continueWorkflow(
         if (
           run.workflowId !== id ||
           run.role !== role ||
-          !run.threadId ||
+          (!previous.dsh && !run.threadId) ||
           run.status !== 'completed'
         )
           throw new Error(`上一轮 ${role} 会话不可继续`);

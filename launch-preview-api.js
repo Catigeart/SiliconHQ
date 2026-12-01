@@ -1,3 +1,5 @@
+import { receiptOf } from './session-receipt.js';
+import { continuationRoutes } from './round-routing.js';
 import { catalogTemplates, launchConfig } from './workflow-catalog.js';
 import { projectDocuments } from './project-documents.js';
 import { attachDiff, chatSources, contextReference, reportSources } from './workflow-handoff.js';
@@ -18,7 +20,7 @@ import { inspectTrackedDiff } from './workflow-git.js';
 import { hasActiveWorkflowJob, resolveStartPlan } from './native.js';
 import { randomUUID } from 'node:crypto';
 
-export function registerLaunchPreviews(ctx, config, endpoint, trials) {
+export function registerLaunchPreviews(ctx, config, endpoint, trials, providers) {
   async function publishPreview(trial, plan, flow, signal) {
     const now = Date.now();
     for (const [key, entry] of trials)
@@ -43,7 +45,8 @@ export function registerLaunchPreviews(ctx, config, endpoint, trials) {
         previous.submitting ||
         previous.superseded ||
         previous.selected !== trial.selected ||
-        previous.flowId !== trial.flowId
+        previous.flowId !== trial.flowId ||
+        previous.round !== trial.round
       )
         throw Object.assign(
           new Error(
@@ -86,7 +89,7 @@ export function registerLaunchPreviews(ctx, config, endpoint, trials) {
       signal,
     );
   }
-  endpoint('prepareContinuation', async ({ sessionId, id, replaces }, signal) => {
+  endpoint('prepareContinuation', async ({ sessionId, id, replaces, routes }, signal) => {
     const agent = ctx.get('agents')?.get(sessionId);
     const cwd = await ensureAgentWorkspace(ctx, agent, signal);
     const store = new WorkflowStore();
@@ -97,7 +100,8 @@ export function registerLaunchPreviews(ctx, config, endpoint, trials) {
         .canContinue
     )
       throw new Error('当前运行无法开始下一轮');
-    const { template, roles } = saved.dsh;
+    const renewed = continuationRoutes(saved.dsh, config, await providers(), routes);
+    const { template, roles } = renewed.plan;
     const describeRoute = (route) =>
       [
         route.instanceName || agentName(route.baseBackend || route.backend),
@@ -118,12 +122,27 @@ export function registerLaunchPreviews(ctx, config, endpoint, trials) {
             (role) => describeRoute(roles[role] || roles.developer),
             saved.maxRepairs,
           ),
+      routeTargets: renewed.targets,
       canInheritReports: !template,
-      rules: '沿用原流程的步骤和执行者。可勾选要交给下一轮的上轮报告。',
+      rules:
+        '本轮按预览中的执行者重新委派。可在引用上下文中选择交给他们的上轮报告、聊天片段和项目文档。' +
+        (renewed.changed.length
+          ? '以下后端的执行定义已更新或尚未记录版本：' +
+            renewed.changed.join('、') +
+            '。请在设置中核对当前定义，启动下一轮即确认使用这些版本。'
+          : ''),
     };
     return publishPreview(
-      { sessionId, cwd, config, flowId: id, round: saved.round ?? 1, replaces },
-      saved.dsh,
+      {
+        sessionId,
+        cwd,
+        config,
+        flowId: id,
+        round: saved.round ?? 1,
+        continuationPlan: renewed.plan,
+        replaces,
+      },
+      renewed.plan,
       flow,
       signal,
     );
@@ -198,12 +217,9 @@ export function registerLaunchPreviews(ctx, config, endpoint, trials) {
   endpoint('commandReceipt', ({ sessionId, seq }) => {
     if (!Number.isSafeInteger(seq) || seq < 0) throw new Error('无效的指令回执');
     const event = ctx.get('agents')?.get(sessionId)?.session?.eventAt(seq);
-    if (
-      event?.type !== 'sihq/launch' ||
-      (event.data.sessionId && event.data.sessionId !== sessionId)
-    )
-      throw new Error('本会话没有该启动回执');
-    return event.data;
+    const receipt = receiptOf(event, sessionId);
+    if (!receipt) throw new Error('本会话没有该启动回执');
+    return receipt;
   });
   endpoint('launchReceipt', async ({ sessionId, token }) => {
     const entry = trials.get(token);
@@ -214,8 +230,7 @@ export function registerLaunchPreviews(ctx, config, endpoint, trials) {
         typeof token === 'string' &&
         events.findLast(
           (event) =>
-            event.type === 'sihq/launch' &&
-            event.data?.sessionId === sessionId &&
+            receiptOf(event, sessionId) &&
             [event.data.jobId, event.data.requestId, event.data.previewToken].includes(token),
         )?.data;
       if (!saved) throw new Error('请从本会话的运行记录查看已提交的任务。');

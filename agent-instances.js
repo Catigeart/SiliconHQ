@@ -1,4 +1,4 @@
-import { setting } from './profile-config.js';
+import { setting, inspectNamedRows } from './profile-config.js';
 import { backendKey, instanceKey, instancePrefix } from './dist/workflow/rules.js';
 import { z } from 'zod';
 import { externalBridge } from './product-adapter.js';
@@ -12,7 +12,7 @@ export {
 
 export { instancePrefix };
 const text = z.string().trim().min(1);
-const instanceSchema = z.strictObject({
+export const instanceSchema = z.strictObject({
   id: text.max(64),
   name: text.max(80),
   backend: text.max(80),
@@ -32,31 +32,15 @@ export function instanceRows(config) {
 /** @typedef {{index:number, id:string, name:string, instance?:AgentInstance, diagnostic?:string}} InstanceEntry */
 /** @returns {InstanceEntry[]} */
 export function inspectInstances(rows) {
-  if (!Array.isArray(rows)) throw new Error('Agent 实例配置必须是数组');
-  const counts = new Map();
-  for (const row of rows) {
-    if (typeof row?.id === 'string') {
-      const id = row.id.trim();
-      counts.set(id, (counts.get(id) ?? 0) + 1);
+  return inspectNamedRows(rows, instanceSchema, '实例').map(({ value: instance, ...entry }) => {
+    if (
+      instance &&
+      (instance.backend.startsWith(instancePrefix) || instance.backend === externalBridge)
+    ) {
+      const { index, id, name } = entry;
+      return { index, id, name, diagnostic: '基础后端不能是其他 Agent 实例或内部桥接后端' };
     }
-  }
-  return rows.map((row, index) => {
-    const id = typeof row?.id === 'string' ? row.id.trim() : '';
-    const name = (typeof row?.name === 'string' && row.name.trim()) || '未命名实例';
-    const entry = { index, id, name };
-    if (id && counts.get(id) > 1) return { ...entry, diagnostic: 'Agent 实例 ID 重复：' + id };
-    const parsed = instanceSchema.safeParse(row);
-    if (!parsed.success)
-      return {
-        ...entry,
-        diagnostic: parsed.error.issues
-          .map((issue) => [issue.path.join('.'), issue.message].filter(Boolean).join('：'))
-          .join('；'),
-      };
-    const instance = parsed.data;
-    if (instance.backend.startsWith(instancePrefix) || instance.backend === externalBridge)
-      return { ...entry, diagnostic: '基础后端不能是其他 Agent 实例或内部桥接后端' };
-    return { ...entry, instance };
+    return instance ? { ...entry, instance } : entry;
   });
 }
 

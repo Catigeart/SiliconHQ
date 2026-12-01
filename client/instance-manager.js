@@ -1,10 +1,10 @@
 import { agentName } from '../dist/workflow/rules.js';
-import { mergeDraft, sameInstanceRoute } from './drafts.js';
+import { mergeDraft } from './drafts.js';
 import { ModelFields } from './model-fields.js';
 import { RowRepair } from './row-repair.js';
 import { ActionMenu, Actions, DraftConflicts, button, h, panelStyle } from './ui.js';
-import { instanceKey, instanceSummary, replaceUsages, usages } from './workflow-model.js';
-import { supportsRoute } from '../route-compatibility.js';
+import { instanceKey, instanceSummary, usages } from './workflow-model.js';
+import { compatibleInstance } from '../route-compatibility.js';
 import React from 'react';
 
 function InstanceDetails({ instance, refs, check, edit, remove, writable, busy }) {
@@ -104,7 +104,6 @@ function InstanceDetails({ instance, refs, check, edit, remove, writable, busy }
 export function InstanceManager({
   config,
   entries,
-  rpc,
   revision,
   writable,
   busy,
@@ -114,7 +113,7 @@ export function InstanceManager({
   refreshProviders,
   instanceCheck,
   modelChoices,
-  write,
+  writeChange,
   back,
   notice,
   notify,
@@ -124,7 +123,6 @@ export function InstanceManager({
   const [replacement, setReplacement] = React.useState('');
   const rawRows = config.agentInstances;
   const rows = entries.flatMap((row) => (row.instance ? [row.instance] : []));
-  const indexOfInstance = (id) => entries.find((row) => row.instance?.id === id)?.index;
   const target = deleting && rows.find((i) => i.id === deleting.id);
   const used = target ? usages(config, instanceKey(target.id)) : [];
   const currentItem = draft && rows.find((row) => row.id === draft.value.id);
@@ -151,79 +149,30 @@ export function InstanceManager({
     }));
   }
   function compatible(route, refs) {
-    const base = providers.find((p) => p.name === route.backend);
-    return (
-      supportsRoute(base, route, undefined) &&
-      refs.every((ref) => supportsRoute(base, route, ref.read))
-    );
+    return compatibleInstance(providers, route, refs);
   }
   async function save() {
     if (stale || !merged?.value) return;
     const i = merged.value;
-    const name = i.name.trim(),
-      base = providers.find((p) => p.name === i.backend);
-    const index = indexOfInstance(i.id);
     if (
-      !name ||
-      name.length > 80 ||
-      rawRows.some(
-        (row, n) => n !== index && typeof row?.name === 'string' && row.name.trim() === name,
-      )
-    ) {
-      notify('请填写唯一的实例名称，最多 80 个字符。');
-      return;
-    }
-    const refs = usages(config, instanceKey(i.id));
-    const unchangedRoute = sameInstanceRoute(currentItem, i);
-    if (!unchangedRoute && i.product && i.product !== base?.product) {
-      notify('产品后端绑定已变化，请重新选择基础后端。');
-      return;
-    }
-    if (!unchangedRoute && !compatible(i, refs)) {
-      notify('请核对后端是否启用，以及模型覆盖、DSH 预设与步骤读写权限是否兼容。');
-      return;
-    }
-    if (!unchangedRoute && i.reasoningEffort && !i.model && !base?.routeDefaults?.model) {
-      notify('选择模型后再设置思考强度。');
-      return;
-    }
-    const product = unchangedRoute ? i.product : base?.product;
-    const item = {
-      id: i.id,
-      name,
-      backend: i.backend,
-      ...(product && { product }),
-    };
-    for (const k of ['provider', 'model', 'reasoningEffort', 'agentPreset'])
-      if (i[k]?.trim()) item[k] = i[k].trim();
-    const next = [...rawRows];
-    if (index === undefined) {
-      if (entries.some((row) => row.id === i.id)) {
-        notify('该 ID 已存在于需要修复的实例中。请先修复该实例。');
-        return;
-      }
-      next.push(item);
-    } else next[index] = item;
-    if (
-      await write(
-        [{ op: 'set', path: ['agentInstances'], value: next }],
+      await writeChange(
+        { kind: 'agent', op: draft.base ? 'update' : 'create', id: i.id, value: i },
         revision,
-        '已保存「' + name + '」。',
+        '已保存「' + i.name.trim() + '」。',
       )
     )
       setDraft(null);
   }
   async function remove() {
     if (stale || !target) return;
-    const next = rows.filter((i) => i.id !== target.id);
-    if (used.length && !next.some((i) => i.id === replacement && compatible(i, used))) return;
-    const index = indexOfInstance(target.id);
-    if (index === undefined) return;
-    const ops = [
-      { op: 'set', path: ['agentInstances'], value: rawRows.filter((_, n) => n !== index) },
-    ];
-    ops.push(...replaceUsages(config, used, instanceKey(replacement)));
-    if (await write(ops, deleting.revision, '已删除「' + target.name + '」。')) setDeleting(null);
+    if (
+      await writeChange(
+        { kind: 'agent', op: 'delete', id: target.id, ...(used.length && { replacement }) },
+        deleting.revision,
+        '已删除「' + target.name + '」。',
+      )
+    )
+      setDeleting(null);
   }
   const v = merged?.value ?? draft?.value;
   const refs = v ? usages(config, instanceKey(v.id)) : [];
@@ -234,24 +183,8 @@ export function InstanceManager({
   const presets = backend?.presets ?? [];
   const selectedPreset = presets.find((p) => p.id === v?.agentPreset);
   async function repair(row, value, expected) {
-    const next = [...rawRows];
-    if (value === undefined) next.splice(row.index, 1);
-    else
-      next[row.index] = await rpc('validateInstanceRepair', {
-        rows: rawRows,
-        index: row.index,
-        value,
-      });
-    if (row.id && !next.some((i) => typeof i?.id === 'string' && i.id.trim() === row.id)) {
-      const refs = usages(config, instanceKey(row.id));
-      if (refs.length)
-        throw new Error(
-          '仍被以下步骤引用，请保留原 ID 或先更换步骤的执行者：' +
-            refs.map((r) => r.label).join('、'),
-        );
-    }
-    return write(
-      [{ op: 'set', path: ['agentInstances'], value: next }],
+    return writeChange(
+      { kind: 'agent', op: 'repair', index: row.index, value },
       expected,
       value === undefined ? '已删除此项实例。' : '已修复此项实例。',
     );
@@ -409,13 +342,17 @@ export function InstanceManager({
               'aria-label': agentName(p.name),
               style: panelStyle,
             },
-            h('strong', null, agentName(p.name)),
+            h('strong', null, p.label ?? agentName(p.name)),
             h(
               'small',
               null,
               p.name +
                 ' · ' +
-                [p.registered === false && '未注册', p.read && '只读步骤', p.develop && '开发步骤']
+                [
+                  p.registered === false && (p.restriction || '未注册'),
+                  p.read && '只读步骤',
+                  p.develop && '开发步骤',
+                ]
                   .filter(Boolean)
                   .join('、'),
             ),
@@ -484,7 +421,7 @@ export function InstanceManager({
                   value: p.name,
                   disabled: !compatible({ backend: p.name }, refs),
                 },
-                agentName(p.name),
+                p.label ?? agentName(p.name),
               ),
             ),
           ),

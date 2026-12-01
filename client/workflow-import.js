@@ -72,6 +72,7 @@ export function ImportWorkflow({ rpc, revision, write, close, repairLimit, disab
     setLoading(true);
     try {
       const result = await rpc('prepareImport', {
+        revision: expected,
         file,
         choices: info.backends.map(({ source }, i) => [source, choices[i]]),
         syncBudget,
@@ -88,7 +89,8 @@ export function ImportWorkflow({ rpc, revision, write, close, repairLimit, disab
   async function commit() {
     setLoading(true);
     try {
-      if (await write(plan.ops, expected, '已导入「' + plan.name + '」。')) close();
+      if (await write(plan.ops, expected, '已导入「' + plan.name + '」。', undefined, plan.targets))
+        close();
     } finally {
       setLoading(false);
     }
@@ -114,6 +116,7 @@ export function ImportWorkflow({ rpc, revision, write, close, repairLimit, disab
     ),
     loading && h('p', { role: 'status' }, '处理中…'),
     error && h('p', { role: 'alert' }, error),
+    plan?.warnings?.map((w) => h('p', { key: w, role: 'status' }, w)),
     stale && h('p', { role: 'alert' }, '配置已更新，请重新选择文件以获取最新预览。'),
     info &&
       h(

@@ -13,7 +13,7 @@ import {
 
 import { createReview, verifyReview } from './project-review.mjs';
 import { verifyFlowControls } from './controls.mjs';
-import { verifyInstanceRepair } from './instance-repair.mjs';
+import { verifyWorkflowRepair, verifyInstanceRepair } from './instance-repair.mjs';
 
 async function waitForValue(fn, suffix) {
   const until = Date.now() + 30000;
@@ -207,7 +207,7 @@ export async function verify({
       await page.getByLabel('流程名称', { exact: true }).fill('Smoke 离线改名');
       await button('保存').click();
       await row('Smoke 离线改名').waitFor();
-      await page.getByText(/已保存「Smoke 离线改名」。后端未就绪/).waitFor();
+      await page.getByText(/已保存「Smoke 离线改名」。.*后端未就绪/).waitFor();
       await button('管理 Agent 实例').click();
       await button('编辑', row('Smoke 离线实例')).click();
       await page.getByLabel('实例名称').fill('Smoke 离线实例改名');
@@ -519,6 +519,11 @@ export async function verify({
     if (!baseline) {
       await button('继续下一轮', detail).click();
       const continuation = page.getByRole('dialog', { name: evidenceName, exact: true });
+      const beforeSwitch = models().length;
+      await continuation
+        .getByRole('combobox', { name: '阅读证据', exact: true })
+        .selectOption('sihq-agent:deep');
+      await continuation.getByText(/已重新检查，任务文字已保留/).waitFor();
       await continuation.locator('summary').filter({ hasText: '引用上下文' }).click();
       await continuation
         .getByRole('checkbox', { name: /阅读证据/ })
@@ -533,6 +538,19 @@ export async function verify({
       );
       assert.equal(next.id, waiting.id);
       assert.equal(next.round, 2);
+      assert.equal(next.dsh.template.steps[0].instanceId, 'deep');
+      assert.ok(
+        models()
+          .slice(beforeSwitch)
+          .some(
+            (e) =>
+              e.event === 'start' &&
+              e.tag === 'SMOKE_READ' &&
+              e.model === 'deep' &&
+              e.effort === 'high',
+          ),
+      );
+      assert.ok(next.dsh.handoff.some((source) => source.kind === 'report'));
       const roundDetail = await historyDetail(nextTask);
       await roundDetail.getByLabel('轮次').selectOption('1');
       await roundDetail.getByText(task, { exact: true }).waitFor();
@@ -665,11 +683,7 @@ export async function verify({
       pass(
         'Edited, launched and deleted whitespace-padded legacy workflow IDs by their original rows.',
       );
-      const invalidRow = page.locator('article').filter({ hasText: badName });
-      await button('修复工作流', invalidRow).click();
-      await button('移除失效的输入和退回引用', invalidRow).click();
-      await button('保存修复', invalidRow).click();
-      await button('编辑', row(badName)).waitFor();
+      await verifyWorkflowRepair(page);
       pass('Repaired an invalid template without deleting the other templates.');
     }
     assert.deepEqual(errors, []);

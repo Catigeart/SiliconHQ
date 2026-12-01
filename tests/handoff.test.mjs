@@ -1,3 +1,4 @@
+import { Session, SessionId, appendPluginRecord } from '@deepseek-ai/dsh-session';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, rmSync, symlinkSync, readFileSync, writeFileSync } from 'node:fs';
@@ -96,20 +97,18 @@ test('preview scopes and freezes chosen chat, report and diff across rounds and 
       },
     },
   ];
-  const agent = {
-    id: 's1',
-    session: {
-      header: { cwd },
-      snapshotEvents: () => events,
-      append(type, data) {
-        const seq = events.length;
-        const event = { seq, type, data };
-        events.push(event);
-        return event;
-      },
-      eventAt: (seq) => events[seq],
-    },
-  };
+  const sessionId = SessionId('s1');
+  const session = Session.create(sessionId, [], {
+    version: 4,
+    id: sessionId,
+    cwd,
+    createdAt: Date.now(),
+    isSeeded: false,
+  });
+  for (const _ of events) appendPluginRecord(session, 'plugin:test/context', {});
+  const snapshot = session.snapshotEvents.bind(session);
+  t.mock.method(session, 'snapshotEvents', () => [...events, ...snapshot().slice(events.length)]);
+  const agent = { id: sessionId, session };
   const requests = [];
   let duringStep;
   let command, done;

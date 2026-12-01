@@ -1,3 +1,4 @@
+import { backendRevisions, pinBackend } from './backend-revisions.js';
 import { currentBatch } from './workflow-control.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { instancePrefix, instancesOf, resolveRoute } from './agent-instances.js';
@@ -9,6 +10,7 @@ import { roleForStage } from './dist/workflow/rules.js';
 const routeKeys = [
   'backend',
   'baseBackend',
+  'backendRevision',
   'product',
   'provider',
   'model',
@@ -56,12 +58,16 @@ function revision(route) {
     .digest('hex');
 }
 
-function instanceRoute(flow, step, instance) {
-  const route = resolveRoute({ backend: instancePrefix + instance.id }, [instance]);
+function instanceRoute(flow, step, instance, revisions) {
+  const route = pinBackend(
+    resolveRoute({ backend: instancePrefix + instance.id }, [instance]),
+    revisions,
+  );
   const previous = previousRoute(flow, step);
   if (
     route.instanceId === previous.instanceId &&
     route.baseBackend === previous.baseBackend &&
+    route.backendRevision === previous.backendRevision &&
     sameInstanceRoute(route, previous)
   )
     throw new Error('请选择不同的执行实例或使用原实例重试');
@@ -71,10 +77,11 @@ function instanceRoute(flow, step, instance) {
 export async function reassignmentOptions(ctx, config, flow, executionId) {
   const step = failedStep(flow, executionId);
   const named = instancesOf(config);
+  const revisions = backendRevisions(config);
   const options = await Promise.all(
     named.map(async (instance) => {
       try {
-        const route = instanceRoute(flow, step, instance);
+        const route = instanceRoute(flow, step, instance, revisions);
         await checkedRoute(
           ctx,
           ctx.get('subagents'),
@@ -106,7 +113,7 @@ export function resolveReassignment(config, flow, request) {
   const step = failedStep(flow, request.executionId);
   const instance = instancesOf(config).find((i) => i.id === request.instanceId);
   if (!instance) throw new Error('找不到目标命名实例，请刷新运行详情');
-  const route = instanceRoute(flow, step, instance);
+  const route = instanceRoute(flow, step, instance, backendRevisions(config));
   if (request.revision && request.revision !== revision(route))
     throw new Error('目标实例配置已变更，请刷新并重新选择');
   return {

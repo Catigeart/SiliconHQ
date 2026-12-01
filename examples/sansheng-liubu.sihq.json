@@ -1,0 +1,99 @@
+{
+  "format": "dsh-sihq/workflow",
+  "version": 1,
+  "workflow": {
+    "kind": "custom",
+    "template": {
+      "id": "sansheng-liubu",
+      "name": "三省六部",
+      "includeDiff": false,
+      "steps": [
+        {
+          "id": "wenyi",
+          "name": "中书省 · 问需",
+          "kind": "develop",
+          "instructions": "与用户澄清原始委托。本步交付物是给用户看的需求单。在报告 summary 里用中文列出已确定的目标、范围与验收条件，只问会改变做法的关键问题，并给具体选项。已足够清楚就写“可直接核准”。收到审批退回时合并答复、逐项消除歧义，展示更新后的完整需求单。只拟文，不执行项目任务，不写文件。需求单已交付即可报告 implemented。",
+          "backend": "sihq-agent:antigravity-zhongshu",
+          "inputs": [],
+          "maxRepairs": 0
+        },
+        {
+          "id": "heyi",
+          "name": "用户 · 答疑与核准需求",
+          "kind": "approval",
+          "instructions": "请读《中书省 · 问需》。需要补充或回答问题时，选“退回修改”，目标选“中书省 · 问需”，在说明里写答案。确认需求单完整后点“通过”进入拟旨。",
+          "backend": "human",
+          "inputs": [
+            "wenyi"
+          ],
+          "maxRepairs": 0
+        },
+        {
+          "id": "nizhi",
+          "name": "中书省 · 拟旨",
+          "kind": "develop",
+          "instructions": "根据最新核准需求拟一份自包含、可直接交给执行者的中文提示词。把定稿候选全文放在报告 summary，以【提示词开始】和【提示词结束】包住，写清目标、输入、边界、交付物和可验证的验收标准。保留用户约束。收到门下省或用户退回时逐项修订，边界标记外简述改动。本步只拟文，不执行项目任务、不写文件。已交付完整草案则报告 implemented。",
+          "backend": "sihq-agent:antigravity-zhongshu",
+          "inputs": [
+            "wenyi",
+            "heyi"
+          ],
+          "maxRepairs": 0
+        },
+        {
+          "id": "fengbo",
+          "name": "门下省 · Codex 封驳",
+          "kind": "review",
+          "instructions": "只读审查本轮中书省最新提示词，对照用户核准的需求，检查有无遗漏、越权、内在矛盾、未决假设或不可验证的交付标准。审的是提示词，项目实施发生在签发后。需要改稿给出 changes_requested，按条写出原文、影响和修订要求；材料缺失而不能判断给 blocked。具备执行条件给 passed；报告明确本轮被审的草案。",
+          "reviewPolicy": "strict",
+          "backend": "sihq-agent:codex-menxia",
+          "inputs": [
+            "wenyi",
+            "heyi",
+            "nizhi"
+          ],
+          "returnTo": "nizhi",
+          "maxRepairs": 2
+        },
+        {
+          "id": "qianfa",
+          "name": "用户 · 定稿签发",
+          "kind": "approval",
+          "instructions": "请核对《中书省 · 拟旨》中的提示词全文和门下省审查结论。点“通过”即授权 尚书省通过 DSH 团队执行这一版。若需改稿，选“退回修改”并指定“中书省 · 拟旨”，写明修改要求；新稿要再次过审和签发。拒绝即结束。",
+          "backend": "human",
+          "inputs": [
+            "nizhi",
+            "fengbo"
+          ],
+          "maxRepairs": 0
+        },
+        {
+          "id": "liubu",
+          "name": "尚书省 · DSH 统领六部执行",
+          "kind": "develop",
+          "instructions": "以本轮用户已签发的【提示词开始】至【提示词结束】为授权。使用 DSH 原生共享任务板和原生 spawn 子智能体分工。先按需要建任务，写明对应部门、交付物及验收要求；再用可续接的原生 subagent 启动成员（英文别名 libu-personnel、hubu、libu-rites、bingbu、xingbu、gongbu）。向成员交代各自任务 ID，要求自行认领、执行、完成共享任务并把结果发回尚书省。小任务可按需启用至少两个职责不同的部门；用户明确要求六部时全部启用。吏部拆职责、户部核资源、礼部核接口或文档、兵部实施、刑部独立复核、工部验证。避免并发写同一文件。使用 DSH 的成员列表、消息、等待和任务查询工具收齐每个必需任务的结果和完成状态，再向 SIHQ 提交最终开发报告；列出成员名、任务 ID、结果和证据。无法实际派发、未收齐或任务仍待办时报告 incomplete 及具体阻塞，禁止模拟成员或自报完成代替回执。",
+          "backend": "spawn",
+          "inputs": [
+            "nizhi",
+            "fengbo",
+            "qianfa"
+          ],
+          "maxRepairs": 0
+        }
+      ]
+    }
+  },
+  "instances": [
+    {
+      "id": "antigravity-zhongshu",
+      "name": "中书省 · 问需拟旨",
+      "backend": "sihq-backend:sansheng-antigravity"
+    },
+    {
+      "id": "codex-menxia",
+      "name": "门下省 · 只读封驳",
+      "backend": "sihq-codex-readonly"
+    }
+  ],
+  "profileRepairLimit": 2
+}

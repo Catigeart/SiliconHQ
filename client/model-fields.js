@@ -18,7 +18,7 @@ export function ProviderPicker({ value, set, providers, readOnly, title = '执�
         const usable = readOnly ? p.read : p.develop;
         const detail =
           p.registered === false
-            ? '未注册'
+            ? p.restriction || '未注册'
             : usable
               ? readOnly
                 ? '只读'
@@ -29,7 +29,9 @@ export function ProviderPicker({ value, set, providers, readOnly, title = '执�
         return h(
           'option',
           { key: p.name, value: p.name, disabled: !usable },
-          (p.instance ? '实例 · ' + p.instance.name : agentName(p.name)) + ' · ' + detail,
+          (p.instance ? '实例 · ' + p.instance.name : (p.label ?? agentName(p.name))) +
+            ' · ' +
+            detail,
         );
       }),
     ),
@@ -140,12 +142,13 @@ export function ModelFields({
     effectiveModel,
     canSet && !cli && !!effectiveProvider && !!effectiveModel,
   );
-  if (base?.instance) return h('small', null, '实例设置：' + instanceSummary(base.instance));
   if (!canSet)
     return h(
       'small',
       null,
-      '模型和思考强度沿用执行者「' + backend + '」的实例配置。',
+      base?.instance
+        ? '实例设置：' + instanceSummary(base.instance)
+        : '模型和思考强度沿用执行者「' + backend + '」的实例配置。',
       (provider || model || reasoningEffort) &&
         h(
           'button',

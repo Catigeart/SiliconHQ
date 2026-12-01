@@ -20,6 +20,7 @@ test('the RC5 progress endpoint rejects an invalid or cancelled query before ope
       });
     },
     get(name) {
+      if (name === 'sessionController') return { resolveAgent: async () => undefined };
       assert.equal(name, 'agents');
       sessionRequests++;
       return { get: () => undefined };

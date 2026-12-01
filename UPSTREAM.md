@@ -94,7 +94,7 @@ sihq
 
 ## 编译与安装
 
-依赖：Node.js >=22.13.0、npm。运行时还需要 PATH 中可用且已配置的 Codex CLI。
+依赖：Node.js >=22.19.0、npm。运行时还需要 PATH 中可用且已配置的 Codex CLI。
 以下脚本适用于 Bash 环境（Linux/macOS），可从任意工作目录调用。
 
 ```bash
@@ -694,7 +694,7 @@ sihq kernel resume <id>
 
 ## 统一执行、故障恢复与持久化
 
-Node 要求 >=22.13.0。默认通过 `codex app-server` 的 stdio JSON-RPC 接入；已验证 Codex 0.169.x。初始化会检查版本，关键事件会检查结构。CLI 升级超出已测版本时会明确阻塞；验证新版本时可显式使用 `SIHQ_ALLOW_UNTESTED_CODEX=1`，但不能跳过关键事件结构校验。`@openai/codex-sdk` 固定 0.169.0 用于类型兼容。需要旧 exec 通道时显式设置 `SIHQ_CODEX_TRANSPORT=exec`；它缺少 turn 状态查询能力，恢复保障较弱，不会自动降级到该通道。
+Node 要求 >=22.19.0。默认通过 `codex app-server` 的 stdio JSON-RPC 接入；已验证 Codex 0.169.x。初始化会检查版本，关键事件会检查结构。CLI 升级超出已测版本时会明确阻塞；验证新版本时可显式使用 `SIHQ_ALLOW_UNTESTED_CODEX=1`，但不能跳过关键事件结构校验。`@openai/codex-sdk` 固定 0.169.0 用于类型兼容。需要旧 exec 通道时显式设置 `SIHQ_CODEX_TRANSPORT=exec`；它缺少 turn 状态查询能力，恢复保障较弱，不会自动降级到该通道。
 
 普通任务、聊天、workflow、kernel 阶段与 planner 收尾共用执行器：
 

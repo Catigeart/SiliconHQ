@@ -224,3 +224,16 @@ test('cancelling the model and preset check releases the live test before creati
     gate.resolve();
   }
 });
+
+test('health status distinguishes a static route, an inherited selection, and a live response', async () => {
+  const f = fixture({ models: [] });
+  const initial = await f.check();
+  assert.equal(initial.mode, 'static');
+  assert.equal(initial.status, 'unconfirmed');
+  assert.equal((await f.check(true)).status, 'pass');
+  for (const key of ['model', 'provider', 'reasoningEffort'])
+    delete f.config.agentInstances[0][key];
+  assert.equal((await f.check()).status, 'unconfirmed');
+  assert.equal((await fixture({ answer: 'wrong' }).check(true)).status, 'fail');
+  assert.equal((await fixture().check()).status, 'pass');
+});

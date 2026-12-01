@@ -116,6 +116,21 @@ class LocalAdapter extends LlmAdapter {
             },
           ],
         };
+      } else if (props.verdict && input.includes('SMOKE_CABINET')) {
+        report = {
+          verdict: 'passed',
+          summary: '测试模型已核对签发前草案',
+          criteria: [
+            {
+              criterion: 'SMOKE_CABINET 完成只读演习',
+              result: 'passed',
+              evidence: '核对测试需求单',
+            },
+          ],
+          findings: [],
+          checks: [],
+          limitations: [],
+        };
       } else if (props.outcome) {
         if (input.includes('SMOKE_FIX') && input.includes('first test failed'))
           writeFileSync(
@@ -146,6 +161,21 @@ class LocalAdapter extends LlmAdapter {
 }
 
 export function apply(ctx) {
+  ctx.inject(['subagents'], (scope) => {
+    scope.subagents.registerProvider({
+      name: 'sihq-backend:occupied',
+      inheritsParentContext: false,
+      capabilities: {
+        agentOptions: false,
+        agentPreset: false,
+        outputSchema: false,
+        depthLimit: false,
+      },
+      start() {
+        throw new Error('Unexpected dispatch to foreign provider');
+      },
+    });
+  });
   ctx.llm.registerAdapter(['sihq-test'], new LocalAdapter());
   if (process.env.SIHQ_TEST_PRODUCT)
     ctx.commands.register({

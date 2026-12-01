@@ -86,7 +86,8 @@ export class Journal {
     }
     try {
       // Pin one committed WAL snapshot for all queries in select(); closing releases it.
-      db.exec('BEGIN DEFERRED');
+      // A concurrent connection may briefly hold the exclusive lock during WAL setup or cleanup.
+      db.exec('PRAGMA busy_timeout=250; BEGIN DEFERRED');
       // Version zero also occurs between the first open and schema initialization.
       if (
         journalVersion(db) === 0 &&

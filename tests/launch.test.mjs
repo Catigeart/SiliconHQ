@@ -1,3 +1,4 @@
+import { Session, SessionId } from '@deepseek-ai/dsh-session';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -8,21 +9,13 @@ import { hasActiveWorkflowJob, submitWorkflow } from '../native.js';
 import { WorkflowStore } from '../dist/storage/workflows.js';
 import { RunStore } from '../dist/storage/runs.js';
 
+function makeSession(cwd) {
+  const id = SessionId('chat');
+  return Session.create(id, [], { version: 4, id, cwd, createdAt: Date.now(), isSeeded: false });
+}
+
 function chatFixture() {
-  const events = [];
-  const session = {
-    id: 'chat',
-    session: {
-      header: { cwd: process.cwd() },
-      snapshotEvents: () => events,
-      eventAt: (seq) => events[seq],
-      append(type, data) {
-        const event = { type, data, seq: events.length };
-        events.push(event);
-        return event;
-      },
-    },
-  };
+  const session = { id: 'chat', session: makeSession(process.cwd()) };
   const config = {
     agentInstances: [{ id: 'tester', name: 'Tester', backend: 'spawn', model: 'quick' }],
     templates: [
@@ -191,17 +184,7 @@ test('a delayed job publishes its flow ID and a human decision survives a remove
     flows: new WorkflowStore(join(dir, 'flows')),
     runs: new RunStore(join(dir, 'runs')),
   };
-  const events = [];
-  const parent = {
-    id: 'chat',
-    session: {
-      header: { cwd: dir },
-      append(type, data) {
-        events.push({ type, data });
-        return { seq: events.length - 1 };
-      },
-    },
-  };
+  const parent = { id: 'chat', session: makeSession(dir) };
   const template = {
     id: 'gated',
     name: 'Gated',
@@ -247,9 +230,14 @@ test('a delayed job publishes its flow ID and a human decision survives a remove
     await ready;
     assert.ok(receipt.flowId);
     await Promise.resolve();
-    const recorded = events.findLast(
-      (e) => e.type === 'sihq/launch' && e.data.jobId === receipt.jobId,
-    );
+    const recorded = parent.session
+      .snapshotEvents()
+      .findLast(
+        (e) =>
+          e.ignorable === true &&
+          e.type === 'plugin:dsh-sihq/launch' &&
+          e.data.jobId === receipt.jobId,
+      );
     assert.equal(recorded.data.flowId, receipt.flowId);
     assert.equal((await done).status, 'completed');
     assert.equal(hasActiveWorkflowJob(receipt.flowId), false);

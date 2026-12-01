@@ -1,3 +1,5 @@
+import { assertBackendRevision } from './backend-revisions.js';
+import { assertBackendOwnership } from './backend-definitions.js';
 import { deadline, timeoutOf } from '@deepseek-ai/dsh-timeout';
 import { whileActive } from './cancellation.js';
 import { atomicJson } from './dist/storage/files.js';
@@ -30,6 +32,7 @@ export async function startWithCapacity({
   request,
   prepare = (value) => value,
   receiptFile,
+  backendRevision = null,
   onWaiting,
   timeoutMs = 15 * 60_000,
 }) {
@@ -41,6 +44,8 @@ export async function startWithCapacity({
       signal.throwIfAborted();
       const current = await whileActive(prepare({ ...request, signal }), signal);
       signal.throwIfAborted();
+      assertBackendOwnership(service, current.provider);
+      assertBackendRevision(service, current.provider, backendRevision);
       atomicJson(receiptFile, { state: 'submitting' });
       try {
         // Once submitted, DSH owns admission; the queue timer must never cancel an accepted child.

@@ -195,3 +195,23 @@ test('cancelling during preflight answers before the resolver and creates no Job
   }
   assert.deepEqual(f.counts(), [0, 0]);
 });
+
+test('unconfirmed external models appear under each affected step and allow launch', async () => {
+  const { preflightWorkflow } = await import('../workflow-preflight.js');
+  const service = {
+    getProvider: () => ({ name: 'external', capabilities: { agentOptions: true } }),
+  };
+  const ctx = { get: (n) => ({ subagents: service, jobs: {} })[n] };
+  const steps = ['one', 'two'].map((name) => ({
+    name,
+    kind: 'develop',
+    backend: 'external',
+    model: 'managed',
+  }));
+  const result = await preflightWorkflow(ctx, { template: { steps } }, process.cwd());
+  assert.equal(result.ok, true);
+  assert.deepEqual(
+    result.warnings.map((w) => w.step),
+    ['one', 'two'],
+  );
+});

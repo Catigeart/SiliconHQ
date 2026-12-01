@@ -1,3 +1,8 @@
+import {
+  commandResult,
+  launchTransportError,
+  submitWithReceipt,
+} from '../terminal/launch-receipt.js';
 import { agentName } from '../dist/workflow/rules.js';
 import { createTaskDialog } from './launch-dialog.js';
 import { installRunSidebar } from './run-sidebar.js';
@@ -52,13 +57,11 @@ export function installRunHistory(ctx, call) {
           '/sihq ' + JSON.stringify(args),
           [],
         );
-        if (!response.ok) throw new Error(response.error.message);
+        if (!response.ok) throw response.error;
       } catch (error) {
-        throw Object.assign(new Error(error.message), { deliveryUnknown: true });
+        throw launchTransportError(error);
       }
-      const result = response.value?.result;
-      if (result?.kind !== 'success') throw new Error(result?.text || '提交失败，请检查当前会话。');
-      return result;
+      return commandResult(response.value);
     } finally {
       managedCommands.delete(sessionId);
     }
@@ -540,8 +543,8 @@ export function installRunHistory(ctx, call) {
     );
   }
   async function beginNextRound(sessionId, id) {
-    const prepare = (replaces = undefined) =>
-      call('prepareContinuation', { sessionId, id, replaces });
+    const prepare = (replaces = undefined, routes = []) =>
+      call('prepareContinuation', { sessionId, id, replaces, routes });
     openLaunchDialog(sessionId, await prepare(), true, prepare);
   }
   function openLaunchDialog(sessionId, initialPlan, continuation, prepare) {
@@ -555,26 +558,17 @@ export function installRunHistory(ctx, call) {
       const documents = (request, signal) =>
         call('projectDocuments', { sessionId, token: plan.token, ...request }, signal);
       async function submit(prompt, ids, inheritReports) {
-        let deliveryError, result;
-        try {
-          result = await dispatch(sessionId, [
-            'launch',
-            plan.token,
-            prompt,
-            JSON.stringify(ids),
-            ...(inheritReports ? ['--inherit-reports'] : []),
-          ]);
-        } catch (error) {
-          if (!error.deliveryUnknown) throw error;
-          deliveryError = error;
-        }
-        let receipt;
-        try {
-          receipt = await call('launchReceipt', { sessionId, token: plan.token });
-        } catch {
-          // An accepted run is also accessible from this session's history.
-        }
-        if (deliveryError && !receipt?.jobId && !receipt?.flowId) throw deliveryError;
+        const { result, receipt } = await submitWithReceipt(
+          () =>
+            dispatch(sessionId, [
+              'launch',
+              plan.token,
+              prompt,
+              JSON.stringify(ids),
+              ...(inheritReports ? ['--inherit-reports'] : []),
+            ]),
+          () => call('launchReceipt', { sessionId, token: plan.token }),
+        );
         const view = launchView(
           result ?? { kind: 'success', text: '已收到后台任务回执' },
           receipt ?? {},
@@ -590,7 +584,7 @@ export function installRunHistory(ctx, call) {
       scope,
       bind(initialPlan),
       continuation,
-      async (previousToken) => bind(await prepare(previousToken)),
+      async (previousToken, routes) => bind(await prepare(previousToken, routes)),
       () => history(sessionId),
     );
   }

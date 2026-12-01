@@ -1,3 +1,4 @@
+import { assertBackendRevision } from './backend-revisions.js';
 import { whileActive } from './cancellation.js';
 import { inspectTrackedDiff, baselineSource } from './workflow-git.js';
 import { stat } from 'node:fs/promises';
@@ -17,6 +18,7 @@ export async function preflightWorkflow(ctx, frozen, cwd, options = {}) {
   const { onBaseline, baselineReady, signal } = options;
   signal?.throwIfAborted();
   const diagnostics = [];
+  const warnings = [];
   const issue = (step, message) => diagnostics.push({ step, message });
   const directoryExists =
     typeof cwd === 'string' && (await stat(cwd).catch(() => null))?.isDirectory();
@@ -59,9 +61,11 @@ export async function preflightWorkflow(ctx, frozen, cwd, options = {}) {
   for (const { name, route, readOnly } of entries) {
     signal?.throwIfAborted();
     try {
+      assertBackendRevision(service, route.backend, route.backendRevision);
       const key = JSON.stringify([
         route.backend,
         route.baseBackend,
+        route.backendRevision,
         route.product,
         route.provider,
         route.model,
@@ -71,13 +75,15 @@ export async function preflightWorkflow(ctx, frozen, cwd, options = {}) {
       ]);
       if (!routeChecks.has(key))
         routeChecks.set(key, checkedRoute(ctx, service, route, readOnly, parent, { cwd }));
-      await whileActive(routeChecks.get(key), signal);
+      const { modelCheck } = await whileActive(routeChecks.get(key), signal);
+      if (modelCheck.state === 'unconfirmed')
+        warnings.push({ step: name, message: modelCheck.detail });
     } catch (error) {
       issue(name, error.message);
     }
   }
   signal?.throwIfAborted();
-  return { ok: !diagnostics.length, diagnostics };
+  return { ok: !diagnostics.length, diagnostics, ...(warnings.length && { warnings }) };
 }
 
 export function assertPreflight(report) {

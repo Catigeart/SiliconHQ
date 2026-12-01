@@ -1,25 +1,11 @@
 import { instanceSettingKeys as routeKeys } from '../route-compatibility.js';
 export { sameInstanceRoute } from '../route-compatibility.js';
-import {
-  workflowRowId,
-  builtinRoles,
-  defaultRoleFields,
-  defaultWorkflowId,
-} from '../dist/workflow/rules.js';
+import { workflowRowId, builtinRoles, defaultWorkflowId } from '../dist/workflow/rules.js';
 
+import { builtinSettings } from '../workflow-settings-model.js';
+
+import { sameDraftValue } from '../terminal/config-receipt.js';
 const record = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
-
-function sameDraftValue(a, b) {
-  if (Object.is(a, b)) return true;
-  if (Array.isArray(a) && Array.isArray(b))
-    return a.length === b.length && a.every((value, i) => sameDraftValue(value, b[i]));
-  if (!record(a) || !record(b)) return false;
-  const keys = Object.keys(a).filter((key) => a[key] !== undefined);
-  return (
-    keys.length === Object.keys(b).filter((key) => b[key] !== undefined).length &&
-    keys.every((key) => sameDraftValue(a[key], b[key]))
-  );
-}
 
 const projection = (obj, keys) =>
   Object.fromEntries(keys.filter((key) => obj[key] !== undefined).map((key) => [key, obj[key]]));
@@ -77,6 +63,13 @@ export function mergeDraft(base, mine, current, choice = 'mine') {
     }
     if (!record(before) || !record(local) || !record(remote)) return conflict(path, local, remote);
 
+    // Switching backend protocols changes the meaning of the executable and its options.
+    if (
+      path.length === 0 &&
+      (before.type === 'acp' || before.type === 'claude-code') &&
+      local.type !== remote.type
+    )
+      return conflict(path, local, remote);
     const keys = new Set([...Object.keys(before), ...Object.keys(local), ...Object.keys(remote)]);
     const result = [];
     const groups = [];
@@ -110,9 +103,12 @@ export function mergeDraft(base, mine, current, choice = 'mine') {
 export function workflowDraft(edit, latest, id, choice) {
   if (!edit) return { value: latest, conflicts: [] };
   if (id === defaultWorkflowId) {
-    const keys = [...Object.keys(defaultRoleFields), 'maxRepairs', 'reviewPolicy'];
-    const roles = (config) => projection(config, keys);
-    const merged = mergeDraft(roles(edit.base), roles(edit.value), roles(latest), choice);
+    const merged = mergeDraft(
+      builtinSettings(edit.base),
+      builtinSettings(edit.value),
+      builtinSettings(latest),
+      choice,
+    );
     return { ...merged, value: { ...latest, ...merged.value } };
   }
   const byId = (config) => config.templates.find((row) => workflowRowId(row) === id);

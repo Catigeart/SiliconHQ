@@ -19,6 +19,16 @@ export async function ensureAgentWorkspace(ctx, agent, signal) {
   return localWorkspace(agent, await service.ensure(agent, signal));
 }
 
+// Opening a historical chat does not necessarily activate its root Agent.
+export async function resolveSessionAgent(ctx, sessionId) {
+  const live = ctx.get('agents')?.get(sessionId);
+  if (live) return live;
+  const resolved = await ctx.get('sessionController')?.resolveAgent(sessionId);
+  if (resolved?.error) throw resolved.error;
+  if (!resolved?.agent) throw new Error('请打开关联本地项目的 DSH 会话');
+  return resolved.agent;
+}
+
 export function sessionWorkspace(ctx, sessionId) {
   const agent = ctx.get('agents')?.get(sessionId);
   if (!agent) throw new Error('请打开关联本地项目的 DSH 会话');

@@ -36,7 +36,8 @@ function apply(ctx) {
   const instanceCheck = (payload, signal) => call('instanceCheck', payload, signal);
   const previewStep = (payload) => call('previewStep', payload);
   const modelChoices = createModelChoices(ctx, call);
-  const catalog = (inspectInstanceRows = undefined) => call('workflows', { inspectInstanceRows });
+  const catalog = (inspectInstanceRows = undefined, inspectBackendRows = undefined) =>
+    call('workflows', { inspectInstanceRows, inspectBackendRows });
   const loadProviders = () => call('providers', {});
   function stageTrial(id, draft, instances) {
     const display = (backend, provider, model, effort) => {

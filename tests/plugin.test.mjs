@@ -4,6 +4,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { registerReadonlyCodex } from '../codex-backend.js';
 import { apply, availableProviders, Config, resolveTemplate } from '../plugin.js';
 
 let command;
@@ -73,7 +74,7 @@ test('named launch resolves exact names and keeps ID access for ambiguous names'
     { id: 'b', name: '审查 diff' },
     { id: 'c', name: 'a' },
   ];
-  assert.equal(resolveTemplate(templates, 'a'), 'a');
+  assert.throws(() => resolveTemplate(templates, 'a'), /--template/);
   assert.equal(resolveTemplate(templates, 'c'), 'c');
   assert.throws(() => resolveTemplate(templates, '审查 diff'), /同名/);
   assert.throws(() => resolveTemplate(templates, 'missing'), /找不到/);
@@ -112,6 +113,8 @@ test('named launch, old template ID, and draft preview use DSH Jobs and preserve
     jobs = [];
   let entry;
   const config = { selectedTemplate: 'siliconhq' };
+  const mounted = new Map();
+  registerReadonlyCodex({ subagents: { registerProvider: (p) => mounted.set(p.name, p) } });
   const agent = {
     id: 'test-chat',
     session: { header: { cwd } },
@@ -137,7 +140,9 @@ test('named launch, old template ID, and draft preview use DSH Jobs and preserve
     get(name) {
       if (name === 'agentPresets') return { resolve: async (id) => ({ id }) };
       if (name === 'subagents')
-        return { getProvider: () => ({ capabilities: { agentPreset: true } }) };
+        return {
+          getProvider: (key) => mounted.get(key) ?? { capabilities: { agentPreset: true } },
+        };
       if (name === 'agents') return { get: (id) => (id === agent.id ? agent : undefined) };
       if (name === 'jobs')
         return {

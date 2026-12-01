@@ -1,7 +1,9 @@
 - insert:
     - id: siliconhq-command
       name: dsh-sihq
+      disabled: !!js "ctx.get('profileContext')?.name === 'sihq'"
     - id: siliconhq-readonly-preset
+      disabled: !!js "ctx.get('profileContext')?.name === 'sihq'"
       name: '@deepseek-ai/dsh-agent-preset'
       config:
         id: sihq-readonly
@@ -19,3 +21,6 @@
             name: '@deepseek-ai/dsh-tool-fs-search'
             config:
               sampleOverCapGlobResults: false
+    - id: siliconhq-terminal-bridge
+      name: dsh-sihq/terminal
+      disabled: !!js "!['desktop', 'sihq'].includes(ctx.get('profileContext')?.name)"

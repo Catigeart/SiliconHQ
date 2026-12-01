@@ -1,6 +1,6 @@
 import { reassignmentOptions } from './workflow-reassignment.js';
 import { describeRun, runApprovalContext, runProgress, runStep } from './run-results.js';
-import { scopedFlow, sessionWorkspace } from './dsh-workspace.js';
+import { scopedFlow, sessionWorkspace, resolveSessionAgent } from './dsh-workspace.js';
 import { WorkflowStore } from './dist/storage/workflows.js';
 import { RunStore } from './dist/storage/runs.js';
 import { runProgressQuery } from './dist/storage/workflow-progress.js';
@@ -19,23 +19,26 @@ export function historyPage(store, cwd, sessionId, offset = 0, limit = 25) {
   return store.listPage(cwd, { session: sessionId, offset, limit });
 }
 
-export function registerRunQueries(ctx, config, endpoint) {
-  endpoint('runHistory', ({ sessionId, offset, limit }) =>
+export function registerRunQueries(ctx, config, endpoint, sessionEndpoint) {
+  sessionEndpoint('runHistory', ({ sessionId, offset, limit }) =>
     historyPage(new WorkflowStore(), sessionWorkspace(ctx, sessionId), sessionId, offset, limit),
   );
-  endpoint('runDetail', ({ sessionId, id, round }) => {
+  sessionEndpoint('runDetail', ({ sessionId, id, round }) => {
     const store = new WorkflowStore();
     const flow = scopedFlow(ctx, sessionId, id, store, false);
     return describeRun(flow, new RunStore(), round, { store, active: hasActiveWorkflowJob(id) });
   });
-  endpoint('runProgress', (payload, signal) => {
+  endpoint('runProgress', async (payload, signal) => {
     signal.throwIfAborted();
     const query = runProgressQuery.safeParse(payload);
     if (!query.success) throw new Error('运行进度查询参数无效，请重新打开运行详情。');
+    await resolveSessionAgent(ctx, query.data.sessionId);
     return runProgress(ctx, query.data, new WorkflowStore(), hasActiveWorkflowJob(query.data.id));
   });
-  endpoint('runStep', (payload) => runStep(ctx, payload, new WorkflowStore(), new RunStore()));
-  endpoint('reassignmentOptions', ({ sessionId, id, executionId }) =>
+  sessionEndpoint('runStep', (payload) =>
+    runStep(ctx, payload, new WorkflowStore(), new RunStore()),
+  );
+  sessionEndpoint('reassignmentOptions', ({ sessionId, id, executionId }) =>
     reassignmentOptions(
       ctx,
       config,
@@ -43,7 +46,7 @@ export function registerRunQueries(ctx, config, endpoint) {
       executionId,
     ),
   );
-  endpoint('runApprovalContext', (payload) =>
+  sessionEndpoint('runApprovalContext', (payload) =>
     runApprovalContext(ctx, payload, new WorkflowStore()),
   );
 }

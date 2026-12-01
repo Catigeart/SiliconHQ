@@ -1,6 +1,9 @@
 import { developmentRestriction } from './product-adapter.js';
 import { externalBridge, instancePrefix } from './agent-instances.js';
 
+import { backendRegistration } from './backend-definitions.js';
+import { readonlyBackend } from './route-compatibility.js';
+
 // RC5 exposes getProvider and lifecycle events but has no public enumeration
 // method. Use the registry only to bootstrap already-mounted custom backends.
 function initialNames(service) {
@@ -50,19 +53,31 @@ export function providerCapabilities(
     if (name === externalBridge) return [];
     const provider = service?.getProvider(name);
     if (!provider && !configured.has(name)) return [];
-    const agentPreset = !!provider?.capabilities.agentPreset && !provider.inheritsParentContext;
-    const restriction = developmentRestriction(products.get(name));
-    return [
-      {
-        name,
-        registered: !!provider,
-        agentPreset,
-        read: !!provider && (name === 'sihq-codex-readonly' || agentPreset),
-        develop: !!provider && name !== 'sihq-codex-readonly' && !restriction,
-        ...(restriction && { restriction }),
-        modelOverride: !!provider?.capabilities.agentOptions,
-        ...(provider?.agentRouteDefaults && { routeDefaults: provider.agentRouteDefaults }),
-      },
-    ];
+    return [liveCapabilities(name, provider, products.get(name))];
   });
+}
+
+/** @param {string} name @param {any} provider @param {any} [product] */
+export function liveCapabilities(name, provider, product = undefined) {
+  const backendStatus = backendRegistration(name, provider);
+  const registered = !!provider && backendStatus !== 'conflict';
+  const agentPreset =
+    registered && !!provider.capabilities.agentPreset && !provider.inheritsParentContext;
+  const restriction =
+    backendStatus === 'conflict'
+      ? '后端注册名已被其他 provider 占用：' + name
+      : developmentRestriction(product);
+  return {
+    name,
+    registered,
+    agentPreset,
+    ...(backendStatus && { backendStatus }),
+    ...(product && { product: product.product }),
+    read: registered && (name === readonlyBackend || agentPreset),
+    develop: registered && name !== readonlyBackend && !restriction,
+    ...(restriction && { restriction }),
+    modelOverride: registered && !!provider.capabilities.agentOptions,
+    ...(registered &&
+      provider.agentRouteDefaults && { routeDefaults: provider.agentRouteDefaults }),
+  };
 }
